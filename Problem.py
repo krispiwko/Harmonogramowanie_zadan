@@ -33,22 +33,6 @@ def is_right_bracket(char):
     return char == "}" or char == ")" or char == "]"
 
 
-def get_order_sizes(order_num):
-    order_sizes = [0] * (max(order_num.values()) + 1)
-    for node in order_num.keys():
-        order_sizes[order_num[node]] += 1
-    return order_sizes
-
-
-def get_ordered_pairs(order_num, order_sizes):
-    node_pairs = []
-    single_nodes = {order: node for (node, order) in order_num.items() if order_sizes[order] == 1}
-    for i in range(len(order_sizes) - 1):
-        if order_sizes[i] == 1 and order_sizes[i + 1] == 1:
-            node_pairs.append((single_nodes[i], single_nodes[i + 1]))
-    return node_pairs
-
-
 class Problem:
     def __init__(self):
         self.op_count = 0  # ilość operacji
@@ -267,18 +251,6 @@ class Problem:
         draw_graph(self.op_count, graph_c_edges, graph_d_edges, graph_back_edges, hierarchy, self.machine, self.time,
                    time_num)
 
-    def add_edge(self, edge, back=False):
-        tail, head, value = self.get_edge_data(edge, back)
-        self.graph_matrix.add_edge((tail, head), value)
-        self.next_ops[tail].append(head)
-        self.prev_ops[head].append(tail)
-
-    def del_edge(self, edge, back=False):
-        tail, head, value = self.get_edge_data(edge, back)
-        self.graph_matrix.del_edge((tail, head))
-        self.next_ops[tail].remove(head)
-        self.prev_ops[head].remove(tail)
-
     def bellman_ford(self, graph_matrix):
         return graph_matrix.bellman_ford(0, self.op_count + 1)
 
@@ -331,49 +303,7 @@ class Problem:
         prev_choice = self.solution[neighbour]
         return self.change_sol(neighbour, not prev_choice)
 
-    def compute_nw_chain_order(self, no_wait_chain):
-        nw_nodes = self.no_wait_ops[no_wait_chain]
 
-        prev_num = {node: 0 for node in nw_nodes}
-
-        for node in nw_nodes:
-            for prev_node in self.prev_ops[node]:
-                if prev_node in nw_nodes:
-                    prev_num[node] += 1
-
-        zero_prev_set = {node for node in nw_nodes if prev_num[node] == 0}
-        order_num = {node: 0 for node in nw_nodes}
-
-        while zero_prev_set:
-            node = zero_prev_set.pop()
-            for next_node in self.next_ops[node]:
-                if next_node in nw_nodes:
-                    if order_num[next_node] <= order_num[node]:
-                        order_num[next_node] = order_num[node] + 1
-
-                    prev_num[next_node] -= 1
-                    if prev_num[next_node] == 0:
-                        zero_prev_set.add(next_node)
-
-        return order_num
-
-    def get_new_ordered_pairs(self, no_wait_chain):
-        new_order_num = self.compute_nw_chain_order(no_wait_chain)
-        new_order_sizes = get_order_sizes(new_order_num)
-        new_ordered_pairs = get_ordered_pairs(new_order_num, new_order_sizes)
-        return new_ordered_pairs
-
-    def compare_ordered_pairs(self, no_wait_chain, new_ordered_pairs):
-        edges_to_delete = []
-        checked = {pair: False for pair in new_ordered_pairs}
-        old_ordered_pairs = self.no_wait_ordered_pairs[no_wait_chain]
-        for pair in old_ordered_pairs:
-            if pair not in new_ordered_pairs:
-                edges_to_delete.append(pair)
-            else:
-                checked[pair] = True
-        edges_to_add = [pair for pair in new_ordered_pairs if not checked[pair]]
-        return edges_to_add, edges_to_delete
 
     def construct_first_sol(self):
         for i in range(len(self.d_edges)):
@@ -400,16 +330,7 @@ class Problem:
                     self.change_no_wait_chain(edge, added, deleted)
                 self.solution[i] = 1
 
-    def get_edge_data(self, edge, back):
-        if back:
-            tail = edge[1]
-            head = edge[0]
-            value = -self.time[head]
-        else:
-            tail = edge[0]
-            head = edge[1]
-            value = self.time[tail]
-        return tail, head, value
+
 
     def change_no_wait_chain(self, edge, added, deleted):
         no_wait_num = self.no_wait_chain[edge[0]]
