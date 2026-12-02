@@ -275,10 +275,10 @@ def draw_graph(
                     "arrowsize": "0.6",
                     "tailport": "sw",
                     "headport": "se",
-                    "taillabel": assign_label(v, u, negative=True),
+                    "taillabel": assign_label(u, v, negative=True),
                     "constraint": "false"
                     }
-        dot.edge(str(v), str(u), **b_kwargs)
+        dot.edge(str(u), str(v), **b_kwargs)
     # Renderowanie pliku
     output_path = dot.render("graf_problemu", view=True, format="svg")
     print(f"Wygenerowano graf: {output_path}")

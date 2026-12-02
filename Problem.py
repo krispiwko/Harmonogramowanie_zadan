@@ -2,10 +2,15 @@
 # -*- coding: utf-8 -*-
 from typing import Tuple
 
+
 from draw_graph import draw_graph
 from Graph import Graph
+from Solution import Solution
 from scipy.sparse.csgraph import NegativeCycleError
 from collections import deque
+from copy import deepcopy
+import numpy as np
+
 
 def read_exps(text):
     bracket_num = 0  # bracket_num == 0 oznacza, że nie jesteśmy w strukturze innego wyrażenia
@@ -36,8 +41,8 @@ def is_right_bracket(char):
 class Problem:
     def __init__(self):
         self.op_count = 0  # ilość operacji
-        self.c_edges = []  # krawędzie konjunktywne
-        self.d_edges = []  # krawędzie dysjunktywne
+        self.fixed_edges = []  # krawędzie konjunktywne
+        self.alternative_edges = []  # krawędzie dysjunktywne
 
         self.job = []  # lista gdzie indeks to numer operacji, a wartość to zadanie
         self.job_ops = {}  # słownik list z operacjami w i-tym zadaniu
@@ -47,18 +52,64 @@ class Problem:
 
         self.time = []  # lista gdzie indeks to numer operacji, a wartość to czas wykonania
 
-        self.no_wait_chain_num = 0
+        self.no_wait_chain_num = 0  # ilość łańcuchów no-wait
         self.no_wait_chain = []  # lista gdzie indeks to numer operacji, a wartość to numer bloku no-wait
         self.no_wait_ops = {0: []}  # słownik list z operacjami w i-tym bloku no-wait
-        self.no_wait_ordered_pairs = {}
-        self.original_no_wait_ordered_pairs = {}
 
-        self.curr_sol = []
-        self.best_sol = []
-        self.next_ops = [[]]
-        self.prev_ops = [[]]
+        self.original_sol = None
 
-        self.graph_matrix = None
+        self.best_sol = None
+        self.best_fitness = np.inf
+
+    def add_new_op(self, time, machine, job, strict_order):
+        self.time.append(time)
+        self.machine.append(machine)
+        self.job.append(job)
+        if machine not in self.machine_ops:  # Jeżeli nie ma jeszcze tej maszyny
+            self.machine_ops[machine] = []  # Stwórz nową listę dla tej maszyny
+        self.machine_ops[machine].append(self.op_count)  # Dodaj do istniejącej listy dla maszyny
+        if job not in self.job_ops:
+            self.job_ops[job] = []
+        self.job_ops[job].append(self.op_count)  # Dodaj do istniejącej listy dla zadania
+        if strict_order:  # Jeżeli jesteśmy wewnątrz ścisłego porządku sekwencyjnego
+            self.no_wait_chain.append(self.no_wait_chain_num)
+            if self.no_wait_chain_num not in self.no_wait_ops:  # Jeżeli nie ma jeszcze tego bloku no-wait
+                self.no_wait_ops[self.no_wait_chain_num] = []  # Stwórz nową listę dla tego łańcucha
+            self.no_wait_ops[self.no_wait_chain_num].append(
+                self.op_count)  # Dodaj do istniejącej listy dla łańcucha
+        else:
+            self.no_wait_chain.append(0)
+            self.no_wait_ops[0].append(self.op_count)
+        self.op_count += 1
+
+    def add_fixed_edges(self, parse_res_all):
+        for i in range(len(parse_res_all) - 1):  # Dodaj krawędzie last[i] -> first[i+1]
+            for last_op_i in parse_res_all[i]["last"]:
+                for first_op_i_plus_1 in parse_res_all[i + 1]["first"]:
+                    self.fixed_edges.append((last_op_i, first_op_i_plus_1))
+
+    def add_alternatives(self, parse_res_all):
+        for i in range(len(parse_res_all)):  # Stwórz krawędzie dysjunktywne
+            for j in range(i + 1, len(parse_res_all)):
+                ops_i = parse_res_all[i]["ops"]
+                ops_j = parse_res_all[j]["ops"]
+                for op_i in ops_i:
+                    for op_j in ops_j:
+                        if isinstance(op_i, Tuple):
+                            first_ops_i = op_i[0]
+                            last_ops_i = op_i[1]
+                        else:
+                            first_ops_i = [op_i]
+                            last_ops_i = [op_i]
+                        if isinstance(op_j, Tuple):
+                            first_ops_j = op_j[0]
+                            last_ops_j = op_j[1]
+                        else:
+                            first_ops_j = [op_j]
+                            last_ops_j = [op_j]
+                        list_a = [(x, y) for x in last_ops_i for y in first_ops_j]
+                        list_b = [(x, y) for x in last_ops_j for y in first_ops_i]
+                        self.alternative_edges.append((list_a, list_b))
 
     def read_problem(self, problem_file):  # Funkcja czytająca problem z pliku txt
         first = []
@@ -75,9 +126,9 @@ class Problem:
         self.add_new_op(0.0, 0, 0, False)
         self.op_count -= 2
         edges_from_start = [{"first": [], "last": [0], "ops": []}, {"first": first, "last": [], "ops": []}]
-        self.add_c_edges(edges_from_start)
+        self.add_fixed_edges(edges_from_start)
         edges_to_end = [{"first": [], "last": last, "ops": []}, {"first": [self.op_count + 1], "last": [], "ops": []}]
-        self.add_c_edges(edges_to_end)
+        self.add_fixed_edges(edges_to_end)
 
         for same_machine_ops in self.machine_ops.values():
             for i in range(len(same_machine_ops)):
@@ -85,17 +136,11 @@ class Problem:
                     op_i = same_machine_ops[i]
                     op_j = same_machine_ops[j]
                     if self.job[op_i] != self.job[op_j]:
-                        self.d_edges.append(([(op_i, op_j)],
-                                             [(op_j, op_i)]))
+                        self.alternative_edges.append(([(op_i, op_j)],
+                                                       [(op_j, op_i)]))
 
-        self.solution = [-1] * len(self.d_edges)
-        self.sol_edges = self.c_edges.copy()
-
-        for no_wait_chain in range(1, self.no_wait_chain_num + 1):
-            self.no_wait_ordered_pairs[no_wait_chain] = self.get_new_ordered_pairs(no_wait_chain)
-        self.original_no_wait_ordered_pairs = self.no_wait_ordered_pairs.copy()
-
-        self.initialize_graph_matrix()
+        self.original_sol = Solution(self.op_count, len(self.alternative_edges), self.no_wait_chain_num,
+                                     self.no_wait_ops, self.fixed_edges, self.time)
 
     def parse(self, text, job, strict_order=False):  # Rekurencyjna funkcja parsująca
         text = text.strip()
@@ -123,7 +168,7 @@ class Problem:
                     last.extend(parse_res["last"])
             # Jeżeli porządek sekwencyjny (ścisły lub nie)
             if text[0] == "(" or text[0] == "[":
-                self.add_c_edges(parse_res_all)
+                self.add_fixed_edges(parse_res_all)
                 # Zwróć first[0] i last[n]
                 first = parse_res_all[0]["first"]
                 last = parse_res_all[len(parse_res_all) - 1]["last"]
@@ -134,67 +179,13 @@ class Problem:
                     ops.extend(parse_res["ops"])
         return {"first": first, "last": last, "ops": ops}
 
-    def add_new_op(self, time, machine, job, strict_order):
-        self.time.append(time)
-        self.machine.append(machine)
-        self.job.append(job)
-        if machine not in self.machine_ops:  # Jeżeli nie ma jeszcze tej maszyny
-            self.machine_ops[machine] = []  # Stwórz nową listę dla tej maszyny
-        self.machine_ops[machine].append(self.op_count)  # Dodaj do istniejącej listy dla maszyny
-        if job not in self.job_ops:
-            self.job_ops[job] = []
-        self.job_ops[job].append(self.op_count)  # Dodaj do istniejącej listy dla zadania
-        if strict_order:  # Jeżeli jesteśmy wewnątrz ścisłego porządku sekwencyjnego
-            self.no_wait_chain.append(self.no_wait_chain_num)
-            if self.no_wait_chain_num not in self.no_wait_ops:  # Jeżeli nie ma jeszcze tego bloku no-wait
-                self.no_wait_ops[self.no_wait_chain_num] = []  # Stwórz nową listę dla tego łańcucha
-            self.no_wait_ops[self.no_wait_chain_num].append(
-                self.op_count)  # Dodaj do istniejącej listy dla łańcucha
-        else:
-            self.no_wait_chain.append(0)
-            self.no_wait_ops[0].append(self.op_count)
-        self.next_ops.append([])
-        self.prev_ops.append([])
-        self.op_count += 1
-
-    def add_c_edges(self, parse_res_all):
-        for i in range(len(parse_res_all) - 1):  # Dodaj krawędzie last[i] -> first[i+1]
-            for last_op_i in parse_res_all[i]["last"]:
-                for first_op_i_plus_1 in parse_res_all[i + 1]["first"]:
-                    self.c_edges.append((last_op_i, first_op_i_plus_1))
-                    self.prev_ops[first_op_i_plus_1].append(last_op_i)
-                    self.next_ops[last_op_i].append(first_op_i_plus_1)
-
-    def add_alternatives(self, parse_res_all):
-        for i in range(len(parse_res_all)):  # Stwórz krawędzie dysjunktywne
-            for j in range(i + 1, len(parse_res_all)):
-                ops_i = parse_res_all[i]["ops"]
-                ops_j = parse_res_all[j]["ops"]
-                for op_i in ops_i:
-                    for op_j in ops_j:
-                        if isinstance(op_i, Tuple):
-                            first_ops_i = op_i[0]
-                            last_ops_i = op_i[1]
-                        else:
-                            first_ops_i = [op_i]
-                            last_ops_i = [op_i]
-                        if isinstance(op_j, Tuple):
-                            first_ops_j = op_j[0]
-                            last_ops_j = op_j[1]
-                        else:
-                            first_ops_j = [op_j]
-                            last_ops_j = [op_j]
-                        list_a = [(x, y) for x in last_ops_i for y in first_ops_j]
-                        list_b = [(x, y) for x in last_ops_j for y in first_ops_i]
-                        self.d_edges.append((list_a, list_b))
-
     def print_problem(self):
         print("Ilość operacji:")
         print(self.op_count)
-        print("Krawędzie konjunktywne:")
-        print(self.c_edges)
-        print("Krawędzie dysjunktywne:")
-        print(self.d_edges)
+        print("Krawędzie stałe:")
+        print(self.fixed_edges)
+        print("Krawędzie alternatywne:")
+        print(self.alternative_edges)
         print("Zadania:")
         print(self.job)
         print("Maszyny:")
@@ -209,14 +200,8 @@ class Problem:
         print(self.no_wait_chain)
         print("Słownik łańcuchów")
         print(self.no_wait_ops)
-        print("Następne wierzchołki")
-        print(self.next_ops)
-        print("Poprzednie wierzchołki")
-        print(self.prev_ops)
-        print("Macierz grafu")
-        print(self.graph_matrix)
 
-    def draw_graph(self, original=False, time_num=False):
+    def draw_graph(self, original=False, show_time_numbers=False):
         hierarchy = {}
         for w in range(1, self.op_count + 1):
             job_num = self.job[w]
@@ -228,137 +213,72 @@ class Problem:
                 hierarchy[job_num][nw_chain_num] = []
             hierarchy[job_num][nw_chain_num].append(w)
 
-        graph_c_edges = self.c_edges.copy()
+        graph_c_edges = self.fixed_edges.copy()
         graph_d_edges = []
         graph_back_edges = []
         if original:
-            for list_a, list_b in self.d_edges:
+            for list_a, list_b in self.alternative_edges:
                 graph_d_edges.extend(list_a + list_b)
             for i in range(1, self.no_wait_chain_num + 1):
-                graph_back_edges.extend(self.original_no_wait_ordered_pairs[i])
+                graph_back_edges.extend(self.original_sol.back_edges[i])
         else:
-            for i in range(len(self.solution)):
-                list_a, list_b = self.d_edges[i]
-                if self.solution[i] == 0:
+            for i in range(len(self.best_sol.binary_list)):
+                list_a, list_b = self.alternative_edges[i]
+                if self.best_sol.binary_list[i] == 0:
                     graph_c_edges.extend(list_a)
-                elif self.solution[i] == 1:
+                elif self.best_sol.binary_list[i] == 1:
                     graph_c_edges.extend(list_b)
                 else:
                     graph_d_edges.extend(list_a + list_b)
             for i in range(1, self.no_wait_chain_num + 1):
-                graph_back_edges.extend(self.no_wait_ordered_pairs[i])
+                graph_back_edges.extend(self.best_sol.back_edges[i])
 
         draw_graph(self.op_count, graph_c_edges, graph_d_edges, graph_back_edges, hierarchy, self.machine, self.time,
-                   time_num)
+                   show_time_numbers)
 
-    def bellman_ford(self, graph_matrix):
-        return graph_matrix.bellman_ford(0, self.op_count + 1)
+    def get_neighbours(self, curr_sol):
+        return list(range(len(curr_sol.binary_list)))
 
-    def make_move(self, move_index, graph_matrix):
-        prev_choice = self.curr_sol[move_index]
-        new_choice = int(not prev_choice)
-        edges_to_delete = self.d_edges[move_index][prev_choice]
-        edges_to_add = self.d_edges[move_index][new_choice]
-
-
-    def initialize_graph_matrix(self):
-        self.graph_matrix = Graph((self.op_count + 2, self.op_count + 2))
-        for edge in self.c_edges:
-            tail = edge[0]
-            head = edge[1]
-            value = self.time[tail]
-            self.graph_matrix.add_edge((tail, head), value)
-        for no_wait_num in range(1, self.no_wait_chain_num + 1):
-            for edge in self.no_wait_ordered_pairs[no_wait_num]:
-                tail = edge[1]
-                head = edge[0]
-                value = -self.time[head]
-                self.graph_matrix.add_edge((tail, head), value)
-
-    def change_sol(self, index, choice):
-        prev_choice = self.solution[index]
-        edges_to_delete = []
-        if prev_choice != -1:
-            edges_to_delete = self.d_edges[index][prev_choice]
-        for edge in edges_to_delete:
-            self.del_edge(edge)
-        added = []
-        edges_to_add = self.d_edges[index][choice]
-        for edge in edges_to_add:
-            try:
-                added.append(edge)
-                print(edge)
-                max_dist = self.add_edge(edge)
-                self.change_no_wait_chain(edge, added, edges_to_delete)
-            except NegativeCycleError:
-                for added_edge in added:
-                    self.del_edge(added_edge)
-                for deleted_edge in edges_to_delete:
-                    max_dist = self.add_edge(deleted_edge)
-                return False, max_dist
-        self.solution[index] = choice
-        return True, max_dist
-
-    def go_to_neighbour(self, neighbour):
-        prev_choice = self.solution[neighbour]
-        return self.change_sol(neighbour, not prev_choice)
-
-
-
-    def construct_first_sol(self):
-        for i in range(len(self.d_edges)):
-            alternative_pair = self.d_edges[i]
-            added = []
-            deleted = []
-            try:
-                list_a = alternative_pair[0]
-                for edge in list_a:
-                    added.append((edge, False))
-                    self.add_edge(edge)
-                    self.change_no_wait_chain(edge, added, deleted)
-                self.solution[i] = 0
-            except NegativeCycleError:
-                while added:
-                    edge, back = added.pop()
-                    self.del_edge(edge, back)
-                while deleted:
-                    edge = deleted.pop()
-                    self.add_edge(edge, back=True)
-                list_b = alternative_pair[1]
-                for edge in list_b:
-                    self.add_edge(edge)
-                    self.change_no_wait_chain(edge, added, deleted)
-                self.solution[i] = 1
-
-
-
-    def change_no_wait_chain(self, edge, added, deleted):
-        no_wait_num = self.no_wait_chain[edge[0]]
-        if no_wait_num != 0 and self.no_wait_chain[edge[1]] == no_wait_num:
-            new_ordered_pairs = self.get_new_ordered_pairs(no_wait_num)
-            edges_to_add, edges_to_delete = self.compare_ordered_pairs(no_wait_num, new_ordered_pairs)
-            for edge_del in edges_to_delete:
-                deleted.append(edge_del)
-                self.del_edge(edge_del, back=True)
-            for edge_add in edges_to_add:
-                added.append((edge_add, True))
-                self.add_edge(edge_add, back=True)
-            self.no_wait_ordered_pairs[no_wait_num] = new_ordered_pairs
-
-    def get_neighbours(self):
-        return list(range(len(self.solution)))
-
-    def tabo_search(self, max_iter, tabu_tenure, iter_no_improv_max):
-        curr_sol = (self.solution, self.graph_matrix)
+    def tabu_search(self, max_iter, tabu_tenure, iter_no_improv_max):
+        fitness_history = []
+        best_fitness_history = []
+        curr_sol = deepcopy(self.original_sol)
+        curr_sol.construct_first_sol(self.alternative_edges, self.no_wait_chain, self.no_wait_ops, self.time)
+        # print(curr_sol.binary_list)
         self.best_sol = curr_sol
+        self.best_fitness = curr_sol.fitness()
         tabu_list = deque(maxlen=tabu_tenure)
         iter_num = 0
         iter_no_improv = 0
         while iter_num < max_iter and iter_no_improv < iter_no_improv_max:
-            neighbours = self.get_neighbours()
-            for neigh in neighbours:
-                changed, fitness =
-                if neigh in tabu_list:
+            neighbours = self.get_neighbours(curr_sol)
+            best_n = None
+            best_n_fitness = np.inf
+            no_improv = True
+            for n in neighbours:
+                change = curr_sol.make_move(n, self.alternative_edges, self.time, self.no_wait_chain, self.no_wait_ops)
+                fitness = curr_sol.fitness()
+                if fitness < self.best_fitness:
+                    self.best_sol = curr_sol
+                    self.best_fitness = fitness
+                    best_n = n
+                    best_n_fitness = fitness
+                    no_improv = False
+                    iter_no_improv = 0
+                if fitness < best_n_fitness and n not in tabu_list:
+                    best_n = n
+                    best_n_fitness = fitness
+                curr_sol.reverse_move(n, *change, self.time)
+                # print(fitness, self.best_fitness)
+            curr_sol.make_move(best_n, self.alternative_edges, self.time, self.no_wait_chain, self.no_wait_ops)
+            tabu_list.append(best_n)
+            if len(tabu_list) > tabu_tenure:
+                tabu_list.popleft()
+            iter_no_improv += int(no_improv)
+            fitness_history.append(best_n_fitness)
+            best_fitness_history.append(self.best_fitness)
+        return fitness_history, best_fitness_history
+
 
 
 
