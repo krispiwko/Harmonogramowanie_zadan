@@ -30,9 +30,6 @@ def get_back_edges(order_num, order_sizes):
             back_edges.add((single_nodes[i + 1], single_nodes[i]))
     return back_edges
 
-class InitialSolutionNotFound(Exception):
-    pass
-
 class Solution:
     def __init__(self, op_count, alternative_count, nw_chain_num, nw_chain_ops, fixed_edges, time):
         self.op_count = op_count
@@ -48,6 +45,16 @@ class Solution:
         self.back_edges = {nw_chain: self.get_new_back_edges(nw_chain_ops[nw_chain])
                            for nw_chain in range(1, nw_chain_num + 1)}
         # print(self.back_edges)
+
+    def reinitialize_self(self, fixed_edges, nw_chain_ops, time):
+        self.graph_matrix = Graph((self.op_count + 2, self.op_count + 2))
+        self.next_ops = [set() for i in range(self.op_count + 2)]
+        self.prev_ops = [set() for i in range(self.op_count + 2)]
+        self.assign_fixed_edges(fixed_edges, time)
+        nw_chain_num = max(self.back_edges.keys())
+        self.back_edges = {nw_chain: set() for nw_chain in range(1, nw_chain_num + 1)}
+        self.back_edges = {nw_chain: self.get_new_back_edges(nw_chain_ops[nw_chain])
+                           for nw_chain in range(1, nw_chain_num + 1)}
 
     def add_edge(self, edge, value):
         tail = edge[0]
@@ -124,25 +131,112 @@ class Solution:
         return edges_to_add, edges_to_delete, (nw_chain, prev_back_edges)
 
     def is_valid(self):
-        is_valid, max_dist = self.graph_matrix.bellman_ford(0, self.op_count + 1)
+        is_valid, max_dist = self.graph_matrix.max_dist_bellman_ford(0, self.op_count + 1, pred=False)
         return is_valid
 
-    def construct_first_sol(self, alternative_edges, nw_chain, nw_chain_ops, time):
-        for i in range(len(alternative_edges)):
-            added, deleted, deleted_back, nw_alteration = self.make_move(i, alternative_edges, time,
-                                                                         nw_chain, nw_chain_ops, 0)
-            if not self.is_valid():
-                self.reverse_move(i, added, deleted, deleted_back, nw_alteration, time)
-                self.make_move(i, alternative_edges, time,
-                               nw_chain, nw_chain_ops, 1)
-                if not self.is_valid():
-                    raise InitialSolutionNotFound("Nie znaleziono pierwszego rozwiązania!")
+    def get_max_distance_matrix(self):
+        is_valid, max_distance_matrix = self.graph_matrix.matrix_bellman_ford()
+        return max_distance_matrix
+
+    def get_max_path_through_edge(self, edge, time, max_dist_matrix):
+        tail = edge[0]
+        head = edge[1]
+        value = time[edge[0]]
+        max_dist_to_tail = max_dist_matrix[0][tail]
+        max_dist_from_head = max_dist_matrix[head][self.op_count + 1]
+        return max_dist_to_tail + value + max_dist_from_head
+
+    def get_max_path_from_list(self, edge_list, time, max_dist_matrix):
+        return max((self.get_max_path_through_edge(edge, time, max_dist_matrix) for edge in edge_list))
+
+    def get_AMCC_pairs(self, left_alternatives, max_dist_matrix, time):
+        score1 = {}
+        score2 = {}
+        better_choice = {}
+        for index, alternative_pair in left_alternatives.items():
+            list_a, list_b = alternative_pair
+            max_path_a = self.get_max_path_from_list(list_a, time, max_dist_matrix)
+            max_path_b = self.get_max_path_from_list(list_b, time, max_dist_matrix)
+            score1[index] = max(max_path_a, max_path_b)
+            score2[index] = min(max_path_a, max_path_b)
+            better_choice[index] = int(max_path_a > max_path_b)
+        max_score1 = max(score1.values())
+        indexes = [key for key in score1.keys() if score1[key] == max_score1]
+        return indexes, score2, better_choice
+
+    def AMCC_version(self, left_alternatives, max_dist_matrix, time, version=1):
+        indexes, score2, better_choice = self.get_AMCC_pairs(left_alternatives, max_dist_matrix, time)
+        score2 = {key: value for (key, value) in score2.items() if key in indexes}
+        if version == 1:
+            best_move = min(score2, key=score2.get)
+            best_choice = better_choice[best_move]
+        else:
+            best_move = max(score2, key=score2.get)
+            best_choice = better_choice[best_move]
+        return best_move, best_choice
+
+    def SMCP(self, left_alternatives, max_dist_matrix, time):
+        best_score = -np.inf
+        best_move = None
+        best_choice = 0
+        for index, alternative_pair in left_alternatives.items():
+            list_a, list_b = alternative_pair
+            max_path_a = self.get_max_path_from_list(list_a, time, max_dist_matrix)
+            max_path_b = self.get_max_path_from_list(list_b, time, max_dist_matrix)
+            minimal_path = min(max_path_a, max_path_b)
+            if minimal_path > best_score:
+                best_score = minimal_path
+                best_move = index
+                best_choice = int(max_path_a > max_path_b)
+        return best_move, best_choice
+
+    def SMBP(self, left_alternatives, max_dist_matrix, time):
+        best_score = np.inf
+        best_move = None
+        best_choice = 0
+        for index, alternative_pair in left_alternatives.items():
+            list_a, list_b = alternative_pair
+            max_path_a = self.get_max_path_from_list(list_a, time, max_dist_matrix)
+            max_path_b = self.get_max_path_from_list(list_b, time, max_dist_matrix)
+            path_diff = abs(max_path_a - max_path_b)
+            if path_diff < best_score:
+                best_score = path_diff
+                best_move = index
+                best_choice = int(max_path_a > max_path_b)
+        return best_move, best_choice
+
+    def SMSP(self, left_alternatives, max_dist_matrix, time):
+        best_score = -np.inf
+        best_move = None
+        best_choice = 0
+        for index, alternative_pair in left_alternatives.items():
+            list_a, list_b = alternative_pair
+            max_path_a = self.get_max_path_from_list(list_a, time, max_dist_matrix)
+            max_path_b = self.get_max_path_from_list(list_b, time, max_dist_matrix)
+            path_sum = max_path_a + max_path_b
+            if path_sum > best_score:
+                best_score = path_sum
+                best_move = index
+                best_choice = int(max_path_a > max_path_b)
+        return best_move, best_choice
+
+    def get_best_move_and_choice(self, algorithm, left_alternatives, max_dist_matrix, time):
+        if algorithm == "AMCC1":
+            return self.AMCC_version(left_alternatives, max_dist_matrix, time, version=1)
+        if algorithm == "AMCC2":
+            return self.AMCC_version(left_alternatives, max_dist_matrix, time, version=2)
+        if algorithm == "SMCP":
+            return self.SMCP(left_alternatives, max_dist_matrix, time)
+        if algorithm == "SMBP":
+            return self.SMBP(left_alternatives, max_dist_matrix, time)
+        if algorithm == "SMSP":
+            return self.SMSP(left_alternatives, max_dist_matrix, time)
 
     def fitness(self):
-        is_valid, max_dist = self.graph_matrix.bellman_ford(0, self.op_count + 1)
+        is_valid, max_dist, preds = self.graph_matrix.max_dist_bellman_ford(0, self.op_count + 1, pred=True)
         if is_valid:
-            return max_dist
-        return np.inf
+            return max_dist, preds
+        return np.inf, preds
 
     def make_move(self, move_index, alternative_edges, time, nw_chain, nw_chain_ops, new_choice=None):
         alternative = alternative_edges[move_index]

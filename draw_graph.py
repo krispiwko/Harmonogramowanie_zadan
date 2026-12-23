@@ -165,6 +165,7 @@ def make_time_label(op_id, negative=False):
 
 
 def draw_graph(
+        path,
         node_num,
         c_edges,
         d_edges,
@@ -280,5 +281,5 @@ def draw_graph(
                     }
         dot.edge(str(u), str(v), **b_kwargs)
     # Renderowanie pliku
-    output_path = dot.render("graf_problemu", view=True, format="svg")
+    output_path = dot.render(path, view=True, format="svg")
     print(f"Wygenerowano graf: {output_path}")
