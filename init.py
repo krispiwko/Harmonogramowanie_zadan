@@ -9,7 +9,7 @@ importlib.reload(S)
 importlib.reload(P)
 
 # --- Configuration ---
-PROBLEM_FILE = "instancje_test/bal_15x15.txt"
+PROBLEM_FILE = "instancje_test/benchmark_20x20.txt"
 SAVE_PATH = Path("zapisy/first_sol")
 SAVE_PATH.parent.mkdir(parents=True, exist_ok=True)
 

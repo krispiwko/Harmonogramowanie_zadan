@@ -6,7 +6,9 @@ from draw_graph import draw_graph
 from Solution import Solution
 from collections import deque, defaultdict, Counter
 from array import array
+from bisect import insort
 from copy import deepcopy
+import heapq
 import numpy as np
 import matplotlib
 import time
@@ -508,10 +510,10 @@ class Problem:
             else:
                 y_feas = y
 
-            if y_feas.min() < global_best:
-                global_best = y_feas.min()
+            run_best = np.minimum.accumulate(np.minimum(y_feas, global_best))
+            global_best = run_best[-1]
             xs_all.append(x)
-            best_all.append(np.minimum.accumulate(np.minimum(y_feas, global_best)))
+            best_all.append(run_best)
 
             ax.axvline(offset, color="black", lw=0.6)
             offset += len(y)
@@ -570,8 +572,6 @@ class Problem:
           - "LBT":  Longest Block Time first (great for tight no-wait chains)
           - "JOB":  Original job-by-job file order
         """
-        from bisect import insort
-
         # 1. Pre-group each job's ops into blocks (single op or whole no-wait chain)
         job_blocks = {}
         rem_work = {}
@@ -746,10 +746,6 @@ class Problem:
             "best_lb": max(lb_job_sum, lb_mach_sum, lb_cp, lb_mach_ht),
         }
 
-    # @staticmethod
-    # def get_neighbours(curr_sol):
-    #     return list(range(len(curr_sol.binary_list)))
-    #
     def get_neighbours(self, in_path):
         edges = set()
         for i in range(len(in_path) - 1):
@@ -760,33 +756,6 @@ class Problem:
             if edge in self.alternative_of_edge:
                 edges.add(edge)
         return [self.alternative_of_edge[edge] for edge in edges]
-
-        # print(critical_path)
-        # print([self.machine[critical_path[i]] for i in range(len(critical_path))])
-        # print([self.job[critical_path[i]] for i in range(len(critical_path))])
-        # critical_path = deepcopy(in_path)
-        # curr_node = critical_path.pop()
-        # next_node = critical_path.pop()
-        # new_machine_block = True
-        # new_job_block = True
-        # edges = set()
-        # if self.machine[curr_node] == self.machine[next_node]:
-        #     new_machine_block = False
-        # elif self.job[curr_node] == self.job[next_node]:
-        #     new_job_block = False
-        # while critical_path:
-        #     prev_node, curr_node, next_node = curr_node, next_node, critical_path.pop()
-        #     if new_machine_block and self.machine[curr_node] == self.machine[next_node]:
-        #         new_machine_block = False
-        #         new_job_block = True
-        #         edges.add((prev_node, curr_node))
-        #         edges.add((curr_node, next_node))
-        #     elif new_job_block and self.job[curr_node] == self.job[next_node]:
-        #         new_job_block = False
-        #         new_machine_block = True
-        #         edges.add((prev_node, curr_node))
-        #         edges.add((curr_node, next_node))
-        # return [self.alternative_of_edge[edge] for edge in edges if edge in self.alternative_of_edge]
 
     def _perturb(self, sol, n_moves=10, use_critical_only=False):
         """Apply up to n_moves random feasible alternative flips to escape a basin."""
@@ -884,10 +853,262 @@ class Problem:
             sol.reverse_move(move_idx, *ch, self.time)
         return False, np.inf, None, []
 
+    def _compute_machine_ranks(self, sol):
+        """
+        Compute each operation's integer rank (0, 1, ...) on its machine based on
+        selected edges in `sol`. Used as a sticky tie-breaker in Method 3 repair.
+        """
+        ranks = [0] * (self.op_count + 2)
+        for m, ops in self.machine_ops.items():
+            if m <= 0 or len(ops) <= 1:
+                continue
+            ops_set = set(ops)
+            indeg = {op: 0 for op in ops}
+            for u in ops:
+                for v in sol.next_ops[u]:
+                    if v in ops_set:
+                        indeg[v] += 1
+            for op in ops:
+                ranks[op] = indeg[op]
+        return ranks
+
+    def _build_blocks_from_sol(self, sol, starts):
+        """
+        Partition real operations (1..op_count) into rigid scheduling blocks:
+          - Loose op (no_wait_chain == 0) -> single-op block [op]
+          - Strict chain (no_wait_chain == c > 0) -> rigid block in the topological
+            order induced by `sol` (handles {...} nested inside [...] cleanly).
+        """
+        blocks = []
+        op_to_block = [-1] * (self.op_count + 2)
+        op_offsets = [0.0] * (self.op_count + 2)
+
+        # Pre-collect fixed edges strictly inside each no-wait chain (safe for 0-duration ops)
+        internal_fixed = defaultdict(list)
+        for u, v in self.fixed_edges:
+            if u == 0 or v == self.op_count + 1:
+                continue
+            cu = self.no_wait_chain[u]
+            if cu > 0 and cu == self.no_wait_chain[v]:
+                internal_fixed[cu].append((u, v))
+
+        # 1. Create no-wait chain blocks
+        for c in range(1, self.no_wait_chain_num + 1):
+            chain_ops = self.no_wait_ops.get(c, [])
+            if not chain_ops:
+                continue
+            chain_set = set(chain_ops)
+            succ = {u: set() for u in chain_ops}
+            indeg = {u: 0 for u in chain_ops}
+
+            for u in chain_ops:
+                for v in sol.next_ops[u]:
+                    if v in chain_set and v not in succ[u]:
+                        succ[u].add(v)
+                        indeg[v] += 1
+            for u, v in internal_fixed[c]:
+                if u in chain_set and v in chain_set and v not in succ[u]:
+                    succ[u].add(v)
+                    indeg[v] += 1
+
+            heap = [(starts[u], u) for u in chain_ops if indeg[u] == 0]
+            heapq.heapify(heap)
+            ordered = []
+            while heap:
+                _, u = heapq.heappop(heap)
+                ordered.append(u)
+                for v in succ[u]:
+                    indeg[v] -= 1
+                    if indeg[v] == 0:
+                        heapq.heappush(heap, (starts[v], v))
+
+            if len(ordered) != len(chain_ops):
+                ordered = sorted(chain_ops, key=lambda u: (starts[u], u))
+
+            b_id = len(blocks)
+            blocks.append(ordered)
+            acc = 0.0
+            for u in ordered:
+                op_to_block[u] = b_id
+                op_offsets[u] = acc
+                acc += self.time[u]
+
+        # 2. Create single-op blocks for loose operations
+        for op in range(1, self.op_count + 1):
+            if op_to_block[op] == -1:
+                b_id = len(blocks)
+                blocks.append([op])
+                op_to_block[op] = b_id
+                op_offsets[op] = 0.0
+
+        # 3. Build block-level precedence DAG from fixed_edges
+        n_blocks = len(blocks)
+        block_preds = [{} for _ in range(n_blocks)]
+        block_succ_sets = [set() for _ in range(n_blocks)]
+
+        for u, v in self.fixed_edges:
+            if u == 0 or v == self.op_count + 1:
+                continue
+            bu = op_to_block[u]
+            bv = op_to_block[v]
+            if bu == bv or bu < 0 or bv < 0:
+                continue
+            # Require: (S_b[bv] + off[v]) >= (S_b[bu] + off[u]) + time[u]
+            req_delta = op_offsets[u] + self.time[u] - op_offsets[v]
+            if bu not in block_preds[bv] or req_delta > block_preds[bv][bu]:
+                block_preds[bv][bu] = req_delta
+            block_succ_sets[bu].add(bv)
+
+        block_succs = [list(s) for s in block_succ_sets]
+        return blocks, op_to_block, op_offsets, block_preds, block_succs
+
+    def repair_topological_reconstruction(self, sol, starts=None):
+        """
+        Method 3: Topological Unrolling / Active Schedule Reconstruction.
+        1. Extract relaxed pseudo-start-times from `sol`.
+        2. Group loose ops and strict no-wait chains into rigid blocks.
+        3. Schedule blocks left-to-right in topological priority order using the
+           dive's relaxed start times (tie-break: current machine sequence, job id),
+           enforcing both machine and same-job no-overlap constraints.
+        4. Re-encode start times back into a new Solution and compute Hamming distance.
+
+        Returns:
+            (repaired_sol, cmax, violation, preds, hamming_dist)
+            On failure returns (None, np.inf, np.inf, None, 0).
+        """
+        if starts is None:
+            starts = sol.get_relaxed_start_times()
+        if starts is None or not np.all(np.isfinite(starts)):
+            return None, np.inf, np.inf, None, 0
+
+        machine_ranks = self._compute_machine_ranks(sol)
+        blocks, _, op_offsets, block_preds, block_succs = self._build_blocks_from_sol(sol, starts)
+        n_blocks = len(blocks)
+
+        machine_intervals = defaultdict(list)  # machine -> sorted list of (start, end)
+        job_intervals = defaultdict(list)      # job -> sorted list of (start, end)
+
+        def find_leftmost_block_start(block_ops, earliest_start):
+            t = earliest_start
+            while True:
+                conflict = False
+                for op in block_ops:
+                    off = op_offsets[op]
+                    s_op = t + off
+                    e_op = s_op + self.time[op]
+                    if e_op <= s_op + 1e-12:
+                        continue  # zero-duration op occupies no interval
+
+                    m = self.machine[op]
+                    for b_start, b_end in machine_intervals[m]:
+                        if b_start >= e_op - 1e-12:
+                            break
+                        if b_end > s_op + 1e-12:
+                            t = max(t, b_end - off)
+                            conflict = True
+                            break
+                    if conflict:
+                        break
+
+                    j = self.job[op]
+                    for b_start, b_end in job_intervals[j]:
+                        if b_start >= e_op - 1e-12:
+                            break
+                        if b_end > s_op + 1e-12:
+                            t = max(t, b_end - off)
+                            conflict = True
+                            break
+                    if conflict:
+                        break
+
+                if not conflict:
+                    return t
+
+        def block_priority(b_id):
+            b_ops = blocks[b_id]
+            first_op = b_ops[0]
+            min_rank = min(machine_ranks[op] for op in b_ops)
+            return (round(float(starts[first_op]), 9), min_rank, self.job[first_op], first_op, b_id)
+
+        indeg = [len(block_preds[b]) for b in range(n_blocks)]
+        ready = [block_priority(b) for b in range(n_blocks) if indeg[b] == 0]
+        heapq.heapify(ready)
+
+        block_start = [0.0] * n_blocks
+        start_times = [0.0] * (self.op_count + 2)
+        scheduled_count = 0
+
+        while ready:
+            _, _, _, _, b_id = heapq.heappop(ready)
+            b_ops = blocks[b_id]
+            earliest_start = max(
+                (block_start[p] + delta for p, delta in block_preds[b_id].items()),
+                default=0.0,
+            )
+            t = find_leftmost_block_start(b_ops, earliest_start)
+            block_start[b_id] = t
+            scheduled_count += 1
+
+            for op in b_ops:
+                s_op = t + op_offsets[op]
+                e_op = s_op + self.time[op]
+                start_times[op] = s_op
+                if e_op > s_op + 1e-12:
+                    insort(machine_intervals[self.machine[op]], (s_op, e_op))
+                    insort(job_intervals[self.job[op]], (s_op, e_op))
+
+            for succ_b in block_succs[b_id]:
+                indeg[succ_b] -= 1
+                if indeg[succ_b] == 0:
+                    heapq.heappush(ready, block_priority(succ_b))
+
+        if scheduled_count != n_blocks:
+            return None, np.inf, np.inf, None, 0
+
+        cmax = max(
+            (start_times[op] + self.time[op] for op in range(1, self.op_count + 1)),
+            default=0.0,
+        )
+        start_times[self.op_count + 1] = cmax
+
+        # Re-encode conflict-free start times into the alternative graph
+        repaired_sol = deepcopy(self.original_sol)
+        old_binary = list(sol.binary_list)
+        for alt_idx, (list_a, list_b) in enumerate(self.alternative_edges):
+            a_ok = all(start_times[u] + self.time[u] <= start_times[v] + 1e-9 for u, v in list_a)
+            b_ok = all(start_times[u] + self.time[u] <= start_times[v] + 1e-9 for u, v in list_b)
+
+            if a_ok and not b_ok:
+                choice = 0
+            elif b_ok and not a_ok:
+                choice = 1
+            elif a_ok and b_ok:
+                choice = old_binary[alt_idx] if old_binary[alt_idx] in (0, 1) else 0
+            else:
+                u, v = list_a[0]
+                choice = 0 if start_times[u] <= start_times[v] else 1
+
+            repaired_sol.make_move(
+                alt_idx,
+                self.alternative_edges,
+                self.time,
+                self.no_wait_chain,
+                self.no_wait_ops,
+                new_choice=choice,
+            )
+
+        r_cmax, r_preds = repaired_sol.fitness()
+        if r_cmax == np.inf:
+            return None, np.inf, np.inf, None, 0
+
+        hamming_dist = sum(a != b for a, b in zip(old_binary, repaired_sol.binary_list))
+        return repaired_sol, r_cmax, 0.0, r_preds, hamming_dist
+
     def _adjacent_repair_alternatives(self, sol, critical_path=None):
         """
         Adjacent machine alternatives (avoids ~90% cyclic transitive pairs),
         prioritizing pairs adjacent to currently violated no-wait edges.
+        (Kept for comparison experiments.)
         """
         starts = sol.get_relaxed_start_times()
         violated_ops = set()
@@ -1027,15 +1248,19 @@ class Problem:
         osc_patience=10,
         dive_steps=3,
         max_repair_steps=6,
+        tabu_clear_threshold=None,
+        verbose=True,
         label="osc-ts",
     ):
         """
-        Fast Strategic Oscillation Tabu Search:
-        1. Sample a small subset from critical_path (relaxed_fitness only).
-        2. If all critical_path neighbours are infeasible (forward cycle or no-wait violation),
-           switch to 'dive' mode and sample from all_alternatives to cross into infeasible space.
-        3. Only if the entire all_alternatives neighbourhood creates forward cycles,
-           trigger cycle-breaking repair as a last resort.
+        Strategic Oscillation Tabu Search with post-dive Method 3 repair:
+        1. Feasible Tabu Search on critical-path neighbours.
+        2. Trigger a dive after `osc_patience` iterations without improving `best_fit`
+           (or when no feasible non-tabu/aspirated critical-path move exists).
+        3. Dive for `dive_steps` moves into the infeasible region.
+        4. After the dive completes (if infeasible), repair once using Method 3
+           (topological reconstruction) and log the Hamming distance.
+        5. Resume feasible Tabu Search from the repaired solution.
         """
         self._t0 = time.time()
         out_of_time = lambda: time_limit is not None and (time.time() - self._t0) > time_limit
@@ -1077,6 +1302,10 @@ class Problem:
             "oldest_tabu": 0,
             "infeasible": 0,
             "repaired_moves": 0,
+            "method3_repairs": 0,
+            "hamming_dists": [],
+            "hamming_total_dists": [],
+            "repair_logs": [],
             "feasible_steps": 0,
             "infeasible_steps": 0,
             "dives": 0,
@@ -1091,6 +1320,7 @@ class Problem:
 
         tabu = deque(maxlen=tabu_tenure)
         all_alternatives = list(range(len(curr_sol.binary_list)))
+        n_alts = len(all_alternatives)
         nowait_alternatives = [
             i for i, (list_a, list_b) in enumerate(self.alternative_edges)
             if any(self.no_wait_chain[u] > 0 or self.no_wait_chain[v] > 0 for u, v in list_a)
@@ -1099,8 +1329,8 @@ class Problem:
         iter_num = 0
         no_improv_streak = 0
         dive_left = 0
+        dive_start_binary = None
         feasible_streak = 0
-        infeasible_streak = 0
 
         def pick_best(candidates):
             for score, c_cmax, c_viol, n, c_preds, applied_indices in candidates:
@@ -1119,24 +1349,138 @@ class Problem:
 
         while iter_num < max_iter and not out_of_time():
             iter_num += 1
+
+            # --- Step 4: Repair ONLY after the dive has completed (Method 3) ---
+            if mode == "repair":
+                viol_before, cmax_before = viol, cmax
+                repaired_sol, r_cmax, r_viol, r_preds, hamming_dist = (
+                    self.repair_topological_reconstruction(curr_sol)
+                )
+
+                if repaired_sol is not None and r_cmax < np.inf and r_viol <= 1e-9:
+                    hamming_total = (
+                        sum(a != b for a, b in zip(dive_start_binary, repaired_sol.binary_list))
+                        if dive_start_binary is not None
+                        else hamming_dist
+                    )
+                    dive_start_binary = None
+
+                    curr_sol = repaired_sol
+                    cmax, viol, preds = r_cmax, r_viol, r_preds
+                    critical_path = make_path_from_preds(preds, 0, self.op_count + 1)
+
+                    run["method3_repairs"] += 1
+                    run["feasible_steps"] += 1
+                    run["hamming_dists"].append(hamming_dist)
+                    run["hamming_total_dists"].append(hamming_total)
+                    pct_rep = (100.0 * hamming_dist / n_alts) if n_alts else 0.0
+                    pct_tot = (100.0 * hamming_total / n_alts) if n_alts else 0.0
+                    run["repair_logs"].append({
+                        "iter": iter_num,
+                        "hamming": hamming_dist,
+                        "hamming_total": hamming_total,
+                        "total_alts": n_alts,
+                        "hamming_pct": pct_rep,
+                        "viol_before": viol_before,
+                        "cmax_before": cmax_before,
+                        "cmax_after": cmax,
+                    })
+                    run["jumps"].append(len(run["makespans"]))
+                    run["jump_causes"].append("repair_method3")
+
+                    if verbose:
+                        print(
+                            f"[iter {iter_num}] Method 3 repair: "
+                            f"V={viol_before:.2f} -> 0.00 | "
+                            f"Cmax={cmax_before:.2f} -> {cmax:.2f} | "
+                            f"Hamming(repair)={hamming_dist}/{n_alts} ({pct_rep:.1f}%) | "
+                            f"Hamming(dive+repair)={hamming_total}/{n_alts} ({pct_tot:.1f}%)"
+                        )
+
+                    if tabu_clear_threshold is not None and hamming_dist > tabu_clear_threshold:
+                        tabu.clear()
+
+                    # Check if the repaired solution is a new best feasible solution
+                    if cmax < best_fit:
+                        best_sol = deepcopy(curr_sol)
+                        best_fit = cmax
+                        best_sig = tuple(curr_sol.binary_list)
+                        run["best_matches"] = []
+                        self.best_sol = best_sol
+                        self.best_fitness = best_fit
+                        if best_fit <= self.lower_bound + 1e-9:
+                            run["end_reason"] = "lower_bound"
+                            run["makespans"].append(cmax)
+                            run["scores"].append(cmax + lam * viol)
+                            run["violations"].append(viol)
+                            run["lambdas"].append(lam)
+                            run["modes"].append("repair")
+                            break
+                    elif abs(cmax - best_fit) <= 1e-9:
+                        is_same = (tuple(curr_sol.binary_list) == best_sig)
+                        run["best_matches"].append((iter_num, is_same))
+
+                    # Step 5: Resume feasible Tabu Search
+                    mode = "feasible"
+                    no_improv_streak = 0
+                    feasible_streak = 0
+
+                    run["makespans"].append(cmax)
+                    run["scores"].append(cmax + lam * viol)
+                    run["violations"].append(viol)
+                    run["lambdas"].append(lam)
+                    run["modes"].append(mode)
+                    continue
+
+                # Safety fallback if reconstruction ever fails
+                if best_sol is not None:
+                    curr_sol = deepcopy(best_sol)
+                    applied = self._perturb(curr_sol, n_moves=3)
+                    cmax, viol, preds = curr_sol.relaxed_fitness(self.time)
+                    if cmax < np.inf:
+                        critical_path = make_path_from_preds(preds, 0, self.op_count + 1)
+                        tabu.clear()
+                        for m in applied:
+                            tabu.append(m)
+                        dive_start_binary = None
+                        mode = "feasible" if viol <= 1e-9 else "repair"
+                        no_improv_streak = 0
+                        run["restarts"] += 1
+                        run["jumps"].append(len(run["makespans"]))
+                        run["jump_causes"].append("restart_repair_failed")
+                        continue
+                run["end_reason"] = "no_move"
+                break
+
             chosen = None
             cands = []
 
-            # --- Step 1: In "feasible" mode, sample a small subset of critical_path ---
+            # --- Step 1: Feasible Tabu Search on critical_path ---
             if mode == "feasible":
                 cp_pool = self.get_neighbours(critical_path)
-                if cp_pool:
+                if not cp_pool:
+                    mode = "dive"
+                    dive_left = max(1, dive_steps)
+                    dive_start_binary = list(curr_sol.binary_list)
+                    no_improv_streak = 0
+                    run["dives"] += 1
+                    run["jumps"].append(len(run["makespans"]))
+                    run["jump_causes"].append("dive_cp_empty")
+                else:
                     cands, skipped = self._sample_valid_neighbours(
                         curr_sol, cp_pool, lam,
                         target_valid=sample_size, max_evals=max_evals, tabu=tabu,
                     )
                     run["infeasible"] += skipped
 
-                    # Step 2: Are ALL sampled critical_path neighbours infeasible (viol > 0 or forward cycle)?
-                    has_feasible_cp = any(c[2] <= 1e-9 and c[3] not in tabu for c in cands)
+                    has_feasible_cp = any(
+                        c[2] <= 1e-9 and (c[3] not in tabu or c[1] < best_fit)
+                        for c in cands
+                    )
                     if not has_feasible_cp:
                         mode = "dive"
-                        dive_left = dive_steps
+                        dive_left = max(1, dive_steps)
+                        dive_start_binary = list(curr_sol.binary_list)
                         no_improv_streak = 0
                         run["dives"] += 1
                         run["jumps"].append(len(run["makespans"]))
@@ -1144,19 +1488,13 @@ class Problem:
                     else:
                         chosen = pick_best([c for c in cands if c[2] <= 1e-9])
 
-            # --- Step 2: "dive" or "repair" mode ---
-            if chosen is None and mode in ("dive", "repair"):
-                if mode == "dive":
-                    dive_pool = self._adjacent_dive_alternatives(curr_sol)
-                    if not dive_pool:
-                        dive_pool = nowait_alternatives or all_alternatives
-                    use_shuffle = False
-                else:
-                    dive_pool = self._adjacent_repair_alternatives(curr_sol, critical_path)
-                    use_shuffle = False
-                    if not dive_pool:
-                        dive_pool = all_alternatives
-                        use_shuffle = True
+            # --- Step 3: Dive moves into infeasible region ---
+            if chosen is None and mode == "dive":
+                dive_pool = self._adjacent_dive_alternatives(curr_sol)
+                use_shuffle = False
+                if not dive_pool:
+                    dive_pool = nowait_alternatives or all_alternatives
+                    use_shuffle = True
 
                 cands, skipped = self._sample_valid_neighbours(
                     curr_sol,
@@ -1169,18 +1507,15 @@ class Problem:
                 )
                 run["infeasible"] += skipped
 
-                if mode == "dive":
-                    infeas_non_tabu = [c for c in cands if c[2] > 1e-9 and c[3] not in tabu]
-                    if infeas_non_tabu:
-                        # Force the least-damaging infeasible move to cross into infeasible space
-                        infeas_non_tabu.sort(key=lambda c: c[2])  # smallest violation V first
-                        chosen = infeas_non_tabu[0]
-                    else:
-                        chosen = pick_best(cands)
+                infeas_non_tabu = [c for c in cands if c[2] > 1e-9 and c[3] not in tabu]
+                if infeas_non_tabu:
+                    # Force the least-damaging infeasible move to cross into infeasible space
+                    infeas_non_tabu.sort(key=lambda c: c[2])  # smallest violation V first
+                    chosen = infeas_non_tabu[0]
                 else:
                     chosen = pick_best(cands)
 
-            # --- Step 3: If the sample had ZERO forward-acyclic moves, check full neighbourhood ---
+            # --- Fallback: if the sample had ZERO forward-acyclic moves, check full neighbourhood ---
             if chosen is None and not cands:
                 full_cands, full_skipped = self._sample_valid_neighbours(
                     curr_sol, all_alternatives, lam,
@@ -1191,7 +1526,7 @@ class Problem:
                     cands = full_cands
                     chosen = pick_best(cands)
                 else:
-                    # Truly EVERY single-arc flip creates a forward cycle -> trigger cycle-breaking repair
+                    # Every single-arc flip creates a forward cycle -> Method 2 fallback
                     repaired = self._try_repair_fallback(
                         curr_sol, all_alternatives, max_attempts=10, max_repair_steps=max_repair_steps
                     )
@@ -1210,6 +1545,7 @@ class Problem:
                             tabu.clear()
                             for m in applied:
                                 tabu.append(m)
+                            dive_start_binary = None
                             mode = "feasible" if viol <= 1e-9 else "repair"
                             no_improv_streak = 0
                             run["restarts"] += 1
@@ -1241,7 +1577,6 @@ class Problem:
             if viol <= 1e-9:
                 run["feasible_steps"] += 1
                 feasible_streak += 1
-                infeasible_streak = 0
                 if cmax < best_fit:
                     best_sol = deepcopy(curr_sol)
                     best_fit = cmax
@@ -1266,18 +1601,19 @@ class Problem:
                     no_improv_streak += 1
             else:
                 run["infeasible_steps"] += 1
-                infeasible_streak += 1
                 feasible_streak = 0
                 no_improv_streak += 1
 
-            # --- Mode transitions & adaptive penalty lambda ---
+            # --- Mode transitions ---
             if mode == "feasible":
                 if feasible_streak >= update_interval:
                     lam = max(lam * lam_dec, lam_min)
                     feasible_streak = 0
+                # Step 2: Trigger dive after stalling in feasible search
                 if no_improv_streak >= osc_patience:
                     mode = "dive"
-                    dive_left = dive_steps
+                    dive_left = max(1, dive_steps)
+                    dive_start_binary = list(curr_sol.binary_list)
                     no_improv_streak = 0
                     run["dives"] += 1
                     run["jumps"].append(len(run["makespans"]))
@@ -1286,17 +1622,13 @@ class Problem:
             elif mode == "dive":
                 dive_left -= 1
                 if dive_left <= 0:
-                    mode = "repair"
-                    infeasible_streak = 0
-
-            elif mode == "repair":
-                if viol <= 1e-9:
-                    mode = "feasible"
-                    feasible_streak = 0
-                    no_improv_streak = 0
-                elif infeasible_streak >= update_interval:
-                    lam = min(lam * lam_inc, lam_max)
-                    infeasible_streak = 0
+                    # Dive completed: trigger Method 3 repair only if currently infeasible
+                    if viol > 1e-9:
+                        mode = "repair"
+                    else:
+                        dive_start_binary = None
+                        mode = "feasible"
+                        no_improv_streak = 0
 
             curr_score = cmax + lam * viol
             run["makespans"].append(cmax)
