@@ -16,31 +16,118 @@ from pathlib import Path
 matplotlib.use("TkAgg")
 import matplotlib.pyplot as plt
 
-def read_exps(text):
-    bracket_num = 0  # bracket_num == 0 oznacza, że nie jesteśmy w strukturze innego wyrażenia
+class ParserError(ValueError):
+    """Base class for all input file parsing errors."""
+    def __init__(self, message, line_num=None, snippet=None):
+        location = f"Line {line_num}" if line_num is not None else "Input"
+        detail = f" near '{snippet}'" if snippet else ""
+        super().__init__(f"[{location}{detail}] {message}")
+        self.line_num = line_num
+        self.snippet = snippet
+
+class EmptyLineError(ParserError):
+    """Raised when an expression or sub-expression is empty."""
+
+class UnmatchedBracketError(ParserError):
+    """Raised when an opening or closing bracket has no matching pair, or types mismatch."""
+
+class MissingCommaError(ParserError):
+    """Raised when two adjacent expressions/operations are not separated by a comma."""
+
+class EmptyExpressionError(ParserError):
+    """Raised when there is a trailing/leading comma or double comma (', ,')."""
+
+class MissingColonError(ParserError):
+    """Raised when an operation is missing the ':' separator between time and machine."""
+
+class InvalidOperationError(ParserError):
+    """Raised when an operation's time or machine cannot be parsed as float/int or has extra colons."""
+
+MATCHING_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+LEFT_BRACKETS = set(MATCHING_BRACKETS.keys())
+RIGHT_BRACKETS = set(MATCHING_BRACKETS.values())
+
+def is_left_bracket(ch):
+    return ch in LEFT_BRACKETS
+
+def read_exps(text, line_num=None):
+    """
+    Splits a bracketed expression into its top-level comma-separated sub-expressions.
+    Assumes `text` has already had whitespace removed.
+    """
+    if not text or text[0] not in LEFT_BRACKETS:
+        raise UnmatchedBracketError("Expected an opening bracket '(', '[', or '{'.", line_num, text)
+
+    open_br = text[0]
+    expected_close = MATCHING_BRACKETS[open_br]
+
+    # Verify the outer bracket is properly closed at the very end using a stack
+    stack = []
     exps = []
-    exp = ""
-    for char in text[1:-1]:  # Dla znaków wewnątrz nawiasu
-        if bracket_num == 0 and char == ",":  # Jeżeli to przecinek poza nawiasem, to mamy nowe wyrażenie
-            exps.append(exp)  # Dodaj poprzednie wyrażenie do listy wyrażeń
-            exp = ""  # Zresetuj obecne wyrażenie
+    current_start = 1
+
+    for i, ch in enumerate(text):
+        if ch in LEFT_BRACKETS:
+            # Check for missing comma before an opening bracket (e.g. "5:1(2:3,4:5)" or "(1:2)(3:4)")
+            if i > 1 and len(stack) == 1 and text[i - 1] not in (",", *LEFT_BRACKETS):
+                raise MissingCommaError(
+                    f"Missing ',' before '{ch}'.", line_num, text[max(0, i - 5):i + 5]
+                )
+            stack.append(ch)
+        elif ch in RIGHT_BRACKETS:
+            if not stack:
+                raise UnmatchedBracketError(
+                    f"Extra closing bracket '{ch}' with no matching opening bracket.",
+                    line_num, text[max(0, i - 5):i + 5]
+                )
+            top = stack.pop()
+            if MATCHING_BRACKETS[top] != ch:
+                raise UnmatchedBracketError(
+                    f"Mismatched brackets: '{top}' closed by '{ch}'.",
+                    line_num, text[max(0, i - 5):i + 5]
+                )
+            # If we just closed the outer bracket before the end of the string -> missing comma or extra text
+            if not stack and i != len(text) - 1:
+                raise MissingCommaError(
+                    f"Unexpected text '{text[i + 1:]}' after closing '{ch}' (missing outer brackets or comma?).",
+                    line_num, text[i:i + 10]
+                )
+        elif ch == "," and len(stack) == 1:
+            part = text[current_start:i]
+            if not part:
+                raise EmptyExpressionError(
+                    "Empty expression before ',' (check for leading or double commas).",
+                    line_num, text[max(0, i - 5):i + 5]
+                )
+            exps.append(part)
+            current_start = i + 1
         else:
-            exp += char  # W przeciwnym przypadku, dodaj znak do wyrażenia
-        if is_left_bracket(char):
-            bracket_num += 1
-        elif is_right_bracket(char):
-            bracket_num -= 1
-    exps.append(exp)
+            # If we are right after a closing bracket at depth 1 and see a non-comma/non-bracket char
+            if i > 0 and len(stack) == 1 and text[i - 1] in RIGHT_BRACKETS:
+                raise MissingCommaError(
+                    f"Missing ',' after '{text[i - 1]}'.", line_num, text[max(0, i - 5):i + 5]
+                )
+
+    if stack:
+        unclosed = stack[-1]
+        raise UnmatchedBracketError(
+            f"Unclosed bracket '{unclosed}' (expected '{MATCHING_BRACKETS[unclosed]}').",
+            line_num, text[-10:]
+        )
+
+    # Grab the final sub-expression before the closing outer bracket
+    last_part = text[current_start:-1]
+    if not last_part:
+        if len(exps) == 0:
+            raise EmptyExpressionError(
+                f"Empty bracket expression '{open_br}{expected_close}'.", line_num, text
+            )
+        raise EmptyExpressionError(
+            f"Trailing comma before '{expected_close}'.", line_num, text[-10:]
+        )
+    exps.append(last_part)
+
     return exps
-
-
-def is_left_bracket(char):
-    return char == "{" or char == "(" or char == "["
-
-
-def is_right_bracket(char):
-    return char == "}" or char == ")" or char == "]"
-
 
 def transitive_reduction(edges):
     """Return the edges of a DAG that are not implied by a longer path."""
@@ -98,21 +185,6 @@ def make_path_from_preds(preds, start, end):
 class InitialSolutionNotFound(Exception):
     pass
 
-
-def sol_distance(sol1, sol2):
-    sol1_binary_list = sol1.binary_list
-    sol2_binary_list = sol2.binary_list
-    distance = 0
-    index = 0
-    neighbours = set()
-    for x, y in zip(sol1_binary_list, sol2_binary_list):
-        if x != y:
-            distance += 1
-            neighbours.add(index)
-        index += 1
-    return distance, neighbours
-
-
 class Problem:
     def __init__(self):
         self.op_count = 0  # ilość operacji
@@ -140,9 +212,7 @@ class Problem:
         self.best_fitness = np.inf
         self.lower_bound = 0
 
-        self.maxV = 0.5
         self.events = []  # chronologiczny log i-TSAB
-        self.last_nis = None  # info o ostatnim wywołaniu new_initial_solution
         self._t0 = 0.0
 
     def _log(self, kind, **data):
@@ -220,9 +290,12 @@ class Problem:
         self.add_new_op(0.0, 0, 0, False)
         with open(problem_file, "r") as file:
             job_num = 1
-            for line in file:  # dla każdej linijki = dla każdego zadania
-                line = line.strip()
-                parse_res = self.parse(line, job_num)
+            for line_num, line in enumerate(file, start=1):
+                # Remove ALL whitespace (spaces, tabs, newlines) to make parser immune to spaces
+                cleaned = "".join(line.split())
+                if not cleaned:
+                    continue  # Ignore completely blank lines in the txt file
+                parse_res = self.parse(cleaned, job_num, strict_order=False, line_num=line_num)
                 first.extend(parse_res["first"])
                 last.extend(parse_res["last"])
                 job_num += 1
@@ -239,49 +312,91 @@ class Problem:
                     op_i = same_machine_ops[i]
                     op_j = same_machine_ops[j]
                     if self.job[op_i] != self.job[op_j]:
+                        alt_idx = len(self.alternative_edges)
                         self.alternative_edges.append(([(op_i, op_j)],
                                                        [(op_j, op_i)]))
+                        self.alternative_of_edge[(op_i, op_j)] = alt_idx
+                        self.alternative_of_edge[(op_j, op_i)] = alt_idx
 
         self.original_sol = Solution(self.op_count, len(self.alternative_edges), self.no_wait_chain_num,
                                      self.no_wait_ops, self.fixed_edges, self.time)
+        lb_info = self.compute_lower_bounds()
+        self.lower_bound = lb_info["best_lb"]
 
-        # self.lower_bound = self.calculate_lower_bound()
+    def parse(self, text, job, strict_order=False, line_num=None):  # Rekurencyjna funkcja parsująca
+        # Extra safety if parse() is called directly with spaces
+        text = "".join(text.split())
+        if not text:
+            raise EmptyExpressionError("Expression is empty.", line_num, text)
 
-    def parse(self, text, job, strict_order=False):  # Rekurencyjna funkcja parsująca
-        text = text.strip()
         first = []
         last = []
         ops = []
+
         if not is_left_bracket(text[0]):  # Jeżeli to operacja
+            if text[0] in RIGHT_BRACKETS:
+                raise UnmatchedBracketError(
+                    f"Unexpected closing bracket '{text[0]}' with no matching opening bracket.",
+                    line_num, text
+                )
+            if ":" not in text:
+                raise MissingColonError(
+                    f"Operation '{text}' is missing ':' between duration and machine.",
+                    line_num, text
+                )
+            parts = text.split(":")
+            if len(parts) != 2:
+                raise InvalidOperationError(
+                    f"Operation '{text}' has too many ':' separators (expected 'time:machine').",
+                    line_num, text
+                )
+            time_str, machine_str = parts
+            if not time_str or not machine_str:
+                raise InvalidOperationError(
+                    f"Operation '{text}' is missing duration or machine number.",
+                    line_num, text
+                )
+            try:
+                op_time = float(time_str)
+            except ValueError:
+                raise InvalidOperationError(
+                    f"Invalid operation duration '{time_str}' in '{text}'.",
+                    line_num, text
+                )
+            try:
+                machine = int(machine_str)
+            except ValueError:
+                raise InvalidOperationError(
+                    f"Invalid machine number '{machine_str}' in '{text}'.",
+                    line_num, text
+                )
+
             first.append(self.op_count)
             last.append(self.op_count)
             ops.append(self.op_count)
-            op_time, machine = text.split(":")
-            op_time, machine = float(op_time), int(machine)
             self.add_new_op(op_time, machine, job, strict_order)
         else:  # Jeżeli to nawias
-            exps = read_exps(text)  # Czytanie wyrażeń wewnątrz nawiasu
+            exps = read_exps(text, line_num=line_num)
             if not strict_order and text[0] == "[":  # Dodanie nowego łańcucha no-wait
                 strict_order = True
                 self.no_wait_chain_num += 1
-            parse_res_all = [self.parse(x, job, strict_order) for x in exps]  # Rekurencja
-            # Jeżeli porządek dowolny
-            if text[0] == "{":
+            parse_res_all = [self.parse(x, job, strict_order, line_num=line_num) for x in exps]
+
+            if text[0] == "{":  # Jeżeli porządek dowolny
                 self.add_alternatives(parse_res_all)
-                for parse_res in parse_res_all:  # Zsumuj wszystkie first i last wyrażeń wewn.
+                for parse_res in parse_res_all:
                     first.extend(parse_res["first"])
                     last.extend(parse_res["last"])
-            # Jeżeli porządek sekwencyjny (ścisły lub nie)
-            if text[0] == "(" or text[0] == "[":
+            if text[0] == "(" or text[0] == "[":  # Jeżeli porządek sekwencyjny (ścisły lub nie)
                 self.add_fixed_edges(parse_res_all)
-                # Zwróć first[0] i last[n]
                 first = parse_res_all[0]["first"]
-                last = parse_res_all[len(parse_res_all) - 1]["last"]
+                last = parse_res_all[-1]["last"]
             if text[0] == "[":  # Gdy porządek ścisły
-                ops.append((first, last))  # Dodaj tylko pierwsze i ostatnie operacje do tworzenia alternatyw
+                ops.append((first, last))
             else:  # Gdy zwykły porządek
-                for parse_res in parse_res_all:  # Dodaj wszystkie operacje do tworzenia alternatyw
+                for parse_res in parse_res_all:
                     ops.extend(parse_res["ops"])
+
         return {"first": first, "last": last, "ops": ops}
 
     def print_problem(self):
@@ -346,66 +461,85 @@ class Problem:
                    self.time,
                    show_time_numbers)
 
-    def plot_history(self, run_labels=None, show_best=True, show_jumps=True, log_y=False):
-        """Połączony wykres wszystkich wywołań TSAB (lub wybranych etykiet)."""
+    def plot_history(
+        self,
+        run_labels=None,
+        show_best=True,
+        show_jumps=True,
+        show_violations=True,
+        show_scores=False,
+        log_y=False,
+    ):
+        """Połączony wykres wszystkich wywołań TSAB / Oscillation TS (lub wybranych etykiet)."""
 
         runs = [r for r in self.tabu_runs if run_labels is None or r["label"] in run_labels]
         if not runs:
             return
+
         fig, ax = plt.subplots(figsize=(12, 5))
+        ax_viol = ax.twinx() if show_violations else None
+
         offset, global_best = 0, np.inf
         xs_all, best_all = [], []
+
         for k, r in enumerate(runs):
             y = np.frombuffer(r["makespans"], dtype=np.float64)
             x = np.arange(offset, offset + len(y))
-            ax.plot(x, y, lw=0.8, color=f"C{k % 10}", label=r["label"])
+            ax.plot(x, y, lw=0.8, color=f"C{k % 10}", label=f"{r['label']} (Cmax)")
+
+            if show_scores and "scores" in r:
+                s = np.frombuffer(r["scores"], dtype=np.float64)
+                ax.plot(x, s, lw=0.7, ls="-.", alpha=0.7, color=f"C{k % 10}",
+                        label=f"{r['label']} (Score)")
+
+            if show_violations and "violations" in r and ax_viol is not None:
+                v = np.frombuffer(r["violations"], dtype=np.float64)
+                ax_viol.plot(x, v, lw=0.8, ls="--", alpha=0.65, color="crimson",
+                             label="Violation V" if k == 0 else None)
+
             if show_jumps:
                 for j in r["jumps"]:
                     ax.axvline(offset + j, color="grey", lw=0.4, ls=":")
-            global_best = min(global_best, y.min())
+
+            # Track best strictly feasible Cmax if violation history exists
+            if "violations" in r:
+                v = np.frombuffer(r["violations"], dtype=np.float64)
+                y_feas = np.where(v <= 1e-9, y, np.inf)
+            else:
+                y_feas = y
+
+            if y_feas.min() < global_best:
+                global_best = y_feas.min()
             xs_all.append(x)
-            best_all.append(np.minimum.accumulate(np.minimum(y, global_best)))
-            ax.axvline(offset, color="black", lw=0.6)  # początek nowego TSAB
+            best_all.append(np.minimum.accumulate(np.minimum(y_feas, global_best)))
+
+            ax.axvline(offset, color="black", lw=0.6)
             offset += len(y)
+
         if show_best:
-            ax.plot(np.concatenate(xs_all), np.concatenate(best_all),
-                    color="black", lw=1.6, label="najlepszy dotąd")
+            best_curve = np.concatenate(best_all)
+            if np.any(np.isfinite(best_curve)):
+                ax.plot(np.concatenate(xs_all), best_curve,
+                        color="black", lw=1.6, label="best feasible Cmax")
+
         if log_y:
             ax.set_yscale("log")
-        ax.set_xlabel("iteracja (kolejne wywołania TSAB)")
+
+        ax.set_xlabel("iteracja")
         ax.set_ylabel("Cmax")
-        ax.legend(ncol=4, fontsize=7)
+
+        # Combine legends from both axes
+        handles, labels = ax.get_legend_handles_labels()
+        if ax_viol is not None:
+            ax_viol.set_ylabel("No-wait violation (V)", color="crimson")
+            ax_viol.tick_params(axis="y", labelcolor="crimson")
+            h2, l2 = ax_viol.get_legend_handles_labels()
+            handles += h2
+            labels += l2
+
+        ax.legend(handles, labels, ncol=3, fontsize=8, loc="upper right")
         plt.tight_layout()
         plt.show()
-
-    def print_path_summary(self):
-        print(
-            f"{'run':10} {'start':>8} {'best':>8} {'iters':>7} {'end':>10}  jumps (stall/cycle/no_move)  aspir oldest infeas")
-        for r in self.tabu_runs:
-            c = Counter(r["jump_causes"])
-            print(f"{r['label']:10} {r['start_fitness']:8.1f} {r['best']:8.1f} {r['iterations']:7d} "
-                  f"{r['end_reason']:>10}  {c['stall']:3d}/{c['cycle']:3d}/{c['no_move']:3d}"
-                  f"{'':16}{r['aspirated']:5d} {r['oldest_tabu']:6d} {r['infeasible']:6d}")
-        ulc = [e for e in self.events if e["kind"] == "ulc"]
-        nis = Counter(e["nis"]["reason"] for e in self.events if e.get("nis"))
-        print("ULC detections:", len(ulc), " NIS endings:", dict(nis))
-        print("end:", next((e["reason"] for e in reversed(self.events) if e["kind"] == "end"), "?"))
-
-    def plot_elite_path(self):
-        import matplotlib.pyplot as plt
-        rounds = [e for e in self.events if e["kind"] == "round"]
-        ulc = [e["n"] for e in self.events if e["kind"] == "ulc"]
-        fig, (a1, a2) = plt.subplots(2, 1, sharex=True, figsize=(10, 6))
-        n = [e["n"] for e in rounds]
-        a1.plot(n, [e["star"] for e in rounds], "k", lw=2, label="C*")
-        a1.plot(n, [min(e["fits"]) for e in rounds], label="najlepszy elitarny")
-        a1.plot(n, [max(e["fits"]) for e in rounds], label="najgorszy elitarny")
-        a2.plot(n, [max(e["dists"]) for e in rounds], label="max D(πk, πi)")
-        a2.axhline(self.max_d, color="r", ls="--", label="maxD")  # zapisz max_d w self
-        for x in ulc:
-            a1.axvline(x, color="orange", lw=1); a2.axvline(x, color="orange", lw=1)
-        a1.set_ylabel("Cmax"); a2.set_ylabel("odległość"); a2.set_xlabel("runda i-TSAB")
-        a1.legend(); a2.legend(); plt.tight_layout(); plt.show()
 
     def construct_first_sol(self, algorithm):
         first_sol = deepcopy(self.original_sol)
@@ -426,7 +560,156 @@ class Problem:
                     return None
         return first_sol
 
-    def find_first_solution(self):
+    def construct_first_sol_fast(self, rule="EST"):
+        """
+        Fast event-driven constructive heuristic (no Bellman-Ford).
+        Available rules:
+          - "EST":  Earliest feasible Start Time (tie-break: Most Work Remaining)
+          - "ECT":  Earliest feasible Completion Time
+          - "MWKR": Most Work Remaining in the job
+          - "LBT":  Longest Block Time first (great for tight no-wait chains)
+          - "JOB":  Original job-by-job file order
+        """
+        from bisect import insort
+
+        # 1. Pre-group each job's ops into blocks (single op or whole no-wait chain)
+        job_blocks = {}
+        rem_work = {}
+        for job_id in sorted(self.job_ops.keys()):
+            ops = self.job_ops[job_id]
+            blocks = []
+            i = 0
+            while i < len(ops):
+                op = ops[i]
+                chain_id = self.no_wait_chain[op]
+                if chain_id == 0:
+                    blocks.append([op])
+                    i += 1
+                else:
+                    block = []
+                    while i < len(ops) and self.no_wait_chain[ops[i]] == chain_id:
+                        block.append(ops[i])
+                        i += 1
+                    blocks.append(block)
+            job_blocks[job_id] = blocks
+            rem_work[job_id] = sum(self.time[op] for op in ops)
+
+        start_times = [0.0] * (self.op_count + 2)
+        machine_intervals = defaultdict(list)  # machine -> sorted list of (start, end)
+
+        def find_leftmost_block_start(block_ops, earliest_start):
+            offsets = []
+            acc = 0.0
+            for op in block_ops:
+                offsets.append(acc)
+                acc += self.time[op]
+
+            t = earliest_start
+            while True:
+                conflict = False
+                for op, off in zip(block_ops, offsets):
+                    m = self.machine[op]
+                    s_op = t + off
+                    e_op = s_op + self.time[op]
+                    for b_start, b_end in machine_intervals[m]:
+                        if b_start >= e_op - 1e-12:
+                            break
+                        if b_end > s_op + 1e-12:
+                            t = max(t, b_end - off)
+                            conflict = True
+                            break
+                    if conflict:
+                        break
+                if not conflict:
+                    return t, offsets, acc
+
+        # Job-by-job pointer state
+        block_ptr = {j: 0 for j in job_blocks}
+        job_time = {j: 0.0 for j in job_blocks}
+        active_jobs = set(job_blocks.keys())
+
+        while active_jobs:
+            best_key = None
+            best_choice = None
+
+            if rule == "JOB":
+                chosen_job = min(active_jobs)
+                b_ops = job_blocks[chosen_job][block_ptr[chosen_job]]
+                t, offsets, dur = find_leftmost_block_start(b_ops, job_time[chosen_job])
+                best_choice = (chosen_job, b_ops, t, offsets, dur)
+            else:
+                for j in active_jobs:
+                    b_ops = job_blocks[j][block_ptr[j]]
+                    t, offsets, dur = find_leftmost_block_start(b_ops, job_time[j])
+                    comp = t + dur
+                    rw = rem_work[j]
+
+                    if rule == "EST":
+                        key = (t, -rw, j)
+                    elif rule == "ECT":
+                        key = (comp, -rw, j)
+                    elif rule == "MWKR":
+                        key = (-rw, t, j)
+                    elif rule == "LBT":
+                        key = (-dur, t, -rw, j)
+                    else:
+                        raise ValueError(f"Unknown rule: {rule}")
+
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_choice = (j, b_ops, t, offsets, dur)
+
+            j, b_ops, t, offsets, dur = best_choice
+            for b_op, off in zip(b_ops, offsets):
+                s_op = t + off
+                e_op = s_op + self.time[b_op]
+                start_times[b_op] = s_op
+                insort(machine_intervals[self.machine[b_op]], (s_op, e_op))
+
+            job_time[j] = t + dur
+            rem_work[j] -= dur
+            block_ptr[j] += 1
+            if block_ptr[j] >= len(job_blocks[j]):
+                active_jobs.remove(j)
+
+        cmax = max(
+            (start_times[op] + self.time[op] for op in range(1, self.op_count + 1)),
+            default=0.0,
+        )
+        start_times[self.op_count + 1] = cmax
+
+        # Encode back into alternative graph
+        first_sol = deepcopy(self.original_sol)
+        for alt_idx, (list_a, list_b) in enumerate(self.alternative_edges):
+            u, v = list_a[0]
+            choice = 0 if start_times[u] <= start_times[v] else 1
+            first_sol.make_move(
+                alt_idx,
+                self.alternative_edges,
+                self.time,
+                self.no_wait_chain,
+                self.no_wait_ops,
+                new_choice=choice,
+            )
+
+        return first_sol, cmax
+
+    def find_first_solution(self, fast=True, rules=("EST", "ECT", "MWKR", "LBT", "JOB")):
+        if fast:
+            best_sol = None
+            best_cmax = np.inf
+            best_rule = None
+
+            for rule in rules:
+                sol, cmax = self.construct_first_sol_fast(rule=rule)
+                if cmax < best_cmax:
+                    best_cmax = cmax
+                    best_sol = sol
+                    best_rule = rule
+
+            self.first_sol = best_sol
+            print(f"Best fast rule: {best_rule} (Cmax = {best_cmax})")
+            return best_sol
         for algorithm in ["AMCC1", "AMCC2", "SMCP", "SMBP", "SMSP"]:
             sol = self.construct_first_sol(algorithm)
             if sol is not None:
@@ -434,13 +717,34 @@ class Problem:
                 return sol
         raise InitialSolutionNotFound("Nie znaleziono rozwiązania początkowego!")
 
-    def calculate_lower_bound(self):
-        job_num = max(self.job)
-        max_job_length = max((sum((self.time[op] for op in self.job_ops[job])) for job in range(1, job_num)))
-        machine_num = max(self.machine)
-        max_machine_length = max(
-            (sum((self.time[op] for op in self.machine_ops[machine])) for machine in range(1, machine_num)))
-        return max(max_job_length, max_machine_length)
+    def compute_lower_bounds(self):
+        from scipy.sparse.csgraph import bellman_ford
+
+        job_ids = [j for j in self.job_ops if j > 0]
+        mach_ids = [m for m in self.machine_ops if m > 0]
+
+        lb_job_sum = max(sum(self.time[op] for op in self.job_ops[j]) for j in job_ids)
+        lb_mach_sum = max(sum(self.time[op] for op in self.machine_ops[m]) for m in mach_ids)
+
+        csr = self.original_sol.graph_matrix.to_csgraph()
+        heads = -bellman_ford(csr, directed=True, indices=(0,))[0]
+        rev_dists = -bellman_ford(csr.T.tocsr(), directed=True, indices=(self.op_count + 1,))[0]
+        tails = [rev_dists[u] - self.time[u] for u in range(self.op_count + 2)]
+
+        lb_cp = heads[self.op_count + 1]
+        lb_mach_ht = max(
+            min(heads[op] for op in self.machine_ops[m])
+            + sum(self.time[op] for op in self.machine_ops[m])
+            + min(tails[op] for op in self.machine_ops[m])
+            for m in mach_ids
+        )
+        return {
+            "job_sum": lb_job_sum,
+            "mach_sum": lb_mach_sum,
+            "original_cp": lb_cp,
+            "mach_head_tail": lb_mach_ht,
+            "best_lb": max(lb_job_sum, lb_mach_sum, lb_cp, lb_mach_ht),
+        }
 
     # @staticmethod
     # def get_neighbours(curr_sol):
@@ -484,82 +788,6 @@ class Problem:
         #         edges.add((curr_node, next_node))
         # return [self.alternative_of_edge[edge] for edge in edges if edge in self.alternative_of_edge]
 
-    def new_initial_solution(self, sol0, sol1):
-        new_sol = deepcopy(sol0)
-        start_d, toward = sol_distance(sol0, sol1)
-        toward = set(toward)  # arcs that still differ from sol1
-        all_arcs = set(range(len(new_sol.binary_list)))
-        flipped = set()  # arcs moved toward sol1; never undo
-        max_iter = max(1, int(self.maxV * start_d))
-        steps = away_moves = 0
-        reason = "max_iter"
-
-        for _ in range(max_iter):
-            best_n, best_f, away = None, np.inf, False
-            record = False
-            for away in (False, True):
-                candidates = (all_arcs - toward - flipped) if away else toward
-                for n in candidates:
-                    change = new_sol.make_move(n, self.alternative_edges, self.time,
-                                               self.no_wait_chain, self.no_wait_ops)
-                    fitness, _preds = new_sol.fitness()
-                    if fitness < self.best_fitness:  # new record during relinking
-                        self.best_fitness = fitness
-                        record = True
-                        break  # move n stays applied
-                    new_sol.reverse_move(n, *change, self.time)
-                    if fitness < best_f:
-                        best_f, best_n = fitness, n
-                if record or best_n is not None:  # away pass only if toward failed
-                    break
-
-            if record:
-                reason = "new_best"
-                break
-            if best_n is None:  # no feasible move at all
-                reason = "stuck"
-                break
-
-            new_sol.make_move(best_n, self.alternative_edges, self.time,
-                              self.no_wait_chain, self.no_wait_ops)
-            steps += 1
-            if away:
-                away_moves += 1
-                toward.add(best_n)
-            else:
-                toward.remove(best_n)
-                flipped.add(best_n)
-
-        self.last_nis = {"reason": reason, "steps": steps, "planned": max_iter,
-                         "away": away_moves, "dist": start_d, "remaining": len(toward)}
-        return new_sol
-
-    def _evaluate_neighbours(self, sol, neighbours):
-        """Wykonalni sąsiedzi jako pary (fitness, n)."""
-        res = []  # Wynik to lista
-        for n in neighbours:  # Dla każdego sąsiada
-            change = sol.make_move(n, self.alternative_edges, self.time,
-                                   self.no_wait_chain, self.no_wait_ops)  # Wykonaj ruch
-            f, _ = sol.fitness()  # Oblicz fitness
-            sol.reverse_move(n, *change, self.time)  # Zrób ruch z powrotem
-            if f < np.inf:  # Jeżeli sąsiad wykonalny
-                res.append((f, n))  # Dodaj do wyniku
-        res.sort(key=lambda t: t[0])  # Posortuj sąsiadów rosnąco względem fitness
-        return res
-
-    @staticmethod
-    def _is_cycling(history, max_c, max_delta):
-        h = history  # Historia fitness
-        last = h[-1]
-        for d in range(2, min(max_delta, len(h) // max_c) + 1):  # Dla różnych rozmiarów bloków z historii
-            if h[len(h) - 1 - d] != last:  # Jeżeli nie zgadza się pierwszy fitness w bloku
-                continue  # Idź dalej (nie sprawdzaj niepotrzebnie wszystkich bloków)
-            block = h[-d:]  # Blok z d ostatnich dodanych fitness
-            if all(h[len(h) - (k + 1) * d: len(h) - k * d] == block  # Jeżeli blok powtarza się max_c razy
-                   for k in range(1, max_c)):
-                return True  # Występuje cykl
-        return False  # W przeciwnym razie, nie ma cyklu
-
     def _perturb(self, sol, n_moves=10, use_critical_only=False):
         """Apply up to n_moves random feasible alternative flips to escape a basin."""
         applied_moves = []
@@ -592,247 +820,496 @@ class Problem:
 
         return applied_moves
 
-    #  Wewnętrzny tabu_search
-    def tabu_search(self, start_sol, max_iter, label, tabu_tenure=8,
-                    iter_no_improv_max=40000, iter_no_improv_bjt=7000,
-                    max_promising=5, max_c=2, max_delta=100,
-                    perturbs_left=5, perturb_strength=5):
-        curr_sol = deepcopy(start_sol)  # Kopiujemy wprowadzone rozwiązanie
-        curr_fit, preds = curr_sol.fitness()  # Obliczamy funkcję celu i poprzedniki z rozwiązania
-        best_sol, best_fit = deepcopy(curr_sol), curr_fit  # Przypisujemy najlepsze rozwiązanie i najlepszą funkcję celu
-        critical_path = make_path_from_preds(preds, 0, self.op_count + 1)  # Obliczamy ścieżkę krytyczną
-        run = {"label": label or f"run-{len(self.tabu_runs)}",
-               "start_fitness": curr_fit,
-               "makespans": array("d", [curr_fit]),
-               "jumps": [], "jump_causes": [],
-               "aspirated": 0, "oldest_tabu": 0, "infeasible": 0,
-               "end_reason": "max_iter", "best": best_fit, "iterations": 0}
+    def apply_move_with_repair(self, sol, forced_move, max_repair_steps=6):
+        """
+        Method 2: Force `forced_move`, then break any resulting positive cycles by
+        flipping conflicting alternative edges on the extracted cycle.
+
+        Returns:
+            (success, cmax, preds, applied_changes)
+        If success is False, `sol` is restored to its original state.
+        """
+        applied = []  # stack of (move_index, change_tuple)
+        locked = set()
+
+        change = sol.make_move(
+            forced_move, self.alternative_edges, self.time, self.no_wait_chain, self.no_wait_ops
+        )
+        applied.append((forced_move, change))
+        locked.add(forced_move)
+
+        for _ in range(max_repair_steps):
+            cmax, preds = sol.fitness()
+            if cmax < np.inf:
+                return True, cmax, preds, applied
+
+            cycle_edges = sol.graph_matrix.find_positive_cycle()
+            if not cycle_edges:
+                break
+
+            cycle_alts = []
+            seen = set()
+            for edge in cycle_edges:
+                if edge in self.alternative_of_edge:
+                    alt_idx = self.alternative_of_edge[edge]
+                    if alt_idx not in locked and alt_idx not in seen:
+                        seen.add(alt_idx)
+                        cycle_alts.append(alt_idx)
+
+            if not cycle_alts:
+                break
+
+            # Greedy repair: check if any single cycle flip restores feasibility immediately
+            for alt_idx in cycle_alts:
+                ch = sol.make_move(
+                    alt_idx, self.alternative_edges, self.time, self.no_wait_chain, self.no_wait_ops
+                )
+                f_test, p_test = sol.fitness()
+                if f_test < np.inf:
+                    applied.append((alt_idx, ch))
+                    locked.add(alt_idx)
+                    return True, f_test, p_test, applied
+                sol.reverse_move(alt_idx, *ch, self.time)
+
+            # Otherwise pick one alternative on the cycle and keep cascading
+            chosen_alt = random.choice(cycle_alts)
+            ch = sol.make_move(
+                chosen_alt, self.alternative_edges, self.time, self.no_wait_chain, self.no_wait_ops
+            )
+            applied.append((chosen_alt, ch))
+            locked.add(chosen_alt)
+
+        # Failed within max_repair_steps -> revert all flips
+        for move_idx, ch in reversed(applied):
+            sol.reverse_move(move_idx, *ch, self.time)
+        return False, np.inf, None, []
+
+    def _adjacent_repair_alternatives(self, sol, critical_path=None):
+        """
+        Adjacent machine alternatives (avoids ~90% cyclic transitive pairs),
+        prioritizing pairs adjacent to currently violated no-wait edges.
+        """
+        starts = sol.get_relaxed_start_times()
+        violated_ops = set()
+        for edges in sol.back_edges.values():
+            for j, i in edges:
+                if starts[j] - (starts[i] + self.time[i]) > 1e-9:
+                    violated_ops.add(i)
+                    violated_ops.add(j)
+
+        cp_set = set(self.get_neighbours(critical_path)) if critical_path else set()
+        priority, cp_other, other = [], [], []
+
+        for ops in self.machine_ops.values():
+            ordered = sorted(ops, key=lambda op: starts[op])
+            for k in range(len(ordered) - 1):
+                u, v = ordered[k], ordered[k + 1]
+                if self.job[u] == self.job[v]:
+                    continue
+                alt_idx = self.alternative_of_edge.get((u, v))
+                if alt_idx is None:
+                    continue
+                if u in violated_ops or v in violated_ops:
+                    priority.append(alt_idx)
+                elif alt_idx in cp_set:
+                    cp_other.append(alt_idx)
+                else:
+                    other.append(alt_idx)
+
+        random.shuffle(priority)
+        random.shuffle(cp_other)
+        random.shuffle(other)
+        return priority + cp_other + other
+
+    def _sample_valid_neighbours(
+            self, sol, pool, lam, target_valid=15, max_evals=30, tabu=None, shuffle=True
+    ):
+        """
+        Evaluate at most `max_evals` random candidates from `pool` using relaxed_fitness only
+        (no expensive cycle-breaking repair inside sampling).
+        Stops early as soon as `target_valid` forward-acyclic moves are collected.
+
+        Returns (sorted_candidates, skipped_forward_cycles).
+        Each candidate tuple is: (score, cmax, viol, move_idx, preds, applied_indices).
+        """
+        order = list(pool)
+        if shuffle:
+            random.shuffle(order)
+        res = []
+        skipped_cycles = 0
+
+        for n in order[:max_evals]:
+            change = sol.make_move(
+                n, self.alternative_edges, self.time, self.no_wait_chain, self.no_wait_ops
+            )
+            cmax, viol, preds = sol.relaxed_fitness(self.time)
+            sol.reverse_move(n, *change, self.time)
+
+            if cmax == np.inf:
+                skipped_cycles += 1
+                continue
+
+            score = cmax + lam * viol
+            res.append((score, cmax, viol, n, preds, [n]))
+
+            if len(res) >= target_valid and (tabu is None or any(c[3] not in tabu for c in res)):
+                break
+
+        res.sort(key=lambda t: (t[0], random.random()))
+        return res, skipped_cycles
+
+    def _try_repair_fallback(self, sol, all_alternatives, max_attempts=10, max_repair_steps=6):
+        """
+        Last resort: only called when EVERY alternative in `all_alternatives` causes a
+        forward cycle as a single flip. Tries cycle-breaking repair on up to `max_attempts`
+        random alternatives and returns the first feasible compound move found.
+        """
+        pool = list(all_alternatives)
+        random.shuffle(pool)
+        for n in pool[:max_attempts]:
+            ok, r_cmax, r_preds, applied = self.apply_move_with_repair(
+                sol, n, max_repair_steps=max_repair_steps
+            )
+            if ok:
+                applied_indices = [m for m, _ in applied]
+                for move_idx, ch in reversed(applied):
+                    sol.reverse_move(move_idx, *ch, self.time)
+                return (r_cmax, r_cmax, 0.0, n, r_preds, applied_indices)
+        return None
+
+    def _adjacent_dive_alternatives(self, sol):
+        """
+        Return adjacent machine alternative indices sorted so moves most likely
+        to violate a no-wait edge come first (no wasted transitive clique cycles).
+        """
+        starts = sol.get_relaxed_start_times()
+        has_nw_pred = set()
+        has_nw_succ = set()
+        for edges in sol.back_edges.values():
+            for later, earlier in edges:
+                has_nw_pred.add(later)
+                has_nw_succ.add(earlier)
+
+        priority, fallback = [], []
+        for ops in self.machine_ops.values():
+            ordered = sorted(ops, key=lambda op: starts[op])
+            for i in range(len(ordered) - 1):
+                u, v = ordered[i], ordered[i + 1]
+                if self.job[u] == self.job[v]:
+                    continue
+                alt_idx = self.alternative_of_edge.get((u, v))
+                if alt_idx is None:
+                    continue
+                # Flipping (u, v) pushes u later and pulls v earlier
+                if u in has_nw_pred or v in has_nw_succ:
+                    priority.append(alt_idx)
+                elif self.no_wait_chain[u] > 0 or self.no_wait_chain[v] > 0:
+                    fallback.append(alt_idx)
+
+        random.shuffle(priority)
+        random.shuffle(fallback)
+        return priority + fallback
+
+    def oscillation_tabu_search(
+        self,
+        start_sol,
+        max_iter=20000,
+        time_limit=300,
+        tabu_tenure=15,
+        lam_init=1.0,
+        lam_min=0.05,
+        lam_max=1000.0,
+        lam_inc=1.5,
+        lam_dec=0.8,
+        update_interval=5,
+        sample_size=15,
+        max_evals=30,
+        osc_patience=10,
+        dive_steps=3,
+        max_repair_steps=6,
+        label="osc-ts",
+    ):
+        """
+        Fast Strategic Oscillation Tabu Search:
+        1. Sample a small subset from critical_path (relaxed_fitness only).
+        2. If all critical_path neighbours are infeasible (forward cycle or no-wait violation),
+           switch to 'dive' mode and sample from all_alternatives to cross into infeasible space.
+        3. Only if the entire all_alternatives neighbourhood creates forward cycles,
+           trigger cycle-breaking repair as a last resort.
+        """
+        self._t0 = time.time()
+        out_of_time = lambda: time_limit is not None and (time.time() - self._t0) > time_limit
+
+        curr_sol = deepcopy(start_sol)
+        cmax, viol, preds = curr_sol.relaxed_fitness(self.time)
+        if cmax == np.inf:
+            raise ValueError("Start solution contains a forward (non no-wait) cycle.")
+
+        lam = lam_init
+        curr_score = cmax + lam * viol
+        critical_path = make_path_from_preds(preds, 0, self.op_count + 1)
+
+        if viol <= 1e-9:
+            best_sol = deepcopy(curr_sol)
+            best_fit = cmax
+            mode = "feasible"
+        else:
+            best_sol = None
+            best_fit = np.inf
+            mode = "repair"
+
+        self.best_sol = best_sol
+        self.best_fitness = best_fit
+        self.events = []
+        self.tabu_runs = []
+
+        run = {
+            "label": label,
+            "start_fitness": cmax,
+            "makespans": array("d", [cmax]),
+            "scores": array("d", [curr_score]),
+            "violations": array("d", [viol]),
+            "lambdas": array("d", [lam]),
+            "modes": [mode],
+            "jumps": [],
+            "jump_causes": [],
+            "aspirated": 0,
+            "oldest_tabu": 0,
+            "infeasible": 0,
+            "repaired_moves": 0,
+            "feasible_steps": 0,
+            "infeasible_steps": 0,
+            "dives": 0,
+            "restarts": 0,
+            "end_reason": "max_iter",
+            "best": best_fit,
+            "iterations": 0,
+        }
+        best_sig = tuple(curr_sol.binary_list) if viol <= 1e-9 else None
+        run["best_matches"] = []  # list of (iter_num, is_same_as_first_best)
         self.tabu_runs.append(run)
 
-        tabu = deque(maxlen=tabu_tenure)  # Lista Tabu to kolejka dwustronna
-        promising = []  # back-jump stack, max_promising entries
-        history = []  # Historia fitness do wykrywania cykli, resetuje się przy znalezieniu lepszego rozw.
-        limit = iter_no_improv_max  # Limit iteracji
-        iter_no_improv = 0  # Iteracje bez zmian
-        need_jump = False  # Flaga do perturbacji
-        iter_num = 0  # Liczba wszystkich iteracji
+        tabu = deque(maxlen=tabu_tenure)
+        all_alternatives = list(range(len(curr_sol.binary_list)))
+        nowait_alternatives = [
+            i for i, (list_a, list_b) in enumerate(self.alternative_edges)
+            if any(self.no_wait_chain[u] > 0 or self.no_wait_chain[v] > 0 for u, v in list_a)
+        ]
 
-        while iter_num < max_iter:  # Dopóki liczba iteracji nie przekroczy max_iter
-            iter_num += 1  # Zwiększ licznik iteracji
-            pre = None  # Zresetuj pre
-
-            if need_jump:
-                cause, need_jump = need_jump, False
-                if promising:
-                    run["jumps"].append(len(run["makespans"]))
-                    run["jump_causes"].append(cause)
-                    entry = promising[-1]
-                    move_f, move_n = entry["moves"].pop(0)
-                    if not entry["moves"]:
-                        promising.pop()
-                    curr_sol = deepcopy(entry["sol"])
-                    tabu = deque(entry["tabu"], maxlen=tabu_tenure)
-                    limit, iter_no_improv = iter_no_improv_bjt, 0
-                    history.clear()
-                elif perturbs_left > 0:
-                    perturbs_left -= 1
-                    applied_moves = self._perturb(curr_sol, n_moves=perturb_strength)
-                    if not applied_moves:
-                        run["end_reason"] = "exhausted"
-                        break
-                    tabu.clear()
-                    for m in applied_moves:
-                        tabu.append(m)
-                    run["jumps"].append(len(run["makespans"]))
-                    run["jump_causes"].append(f"perturb_{cause}")
-                    curr_fit, preds = curr_sol.fitness()
-                    critical_path = make_path_from_preds(preds, 0, self.op_count + 1)
-                    history.clear()
-                    iter_no_improv = 0
-                    continue  # skip the normal move step below for this iteration
-                else:
-                    run["end_reason"] = "exhausted"
-                    break
-            else:
-                neighbours = self.get_neighbours(critical_path)
-                cands = self._evaluate_neighbours(curr_sol, neighbours)
-                run["infeasible"] += len(neighbours) - len(cands)  # NOWE
-                chosen = None
-                for f, n in cands:
-                    if n not in tabu or f < best_fit:
-                        chosen = (f, n)
-                        if n in tabu:
-                            run["aspirated"] += 1  # NOWE
-                        break
-                if chosen is None and cands:
-                    chosen = min(cands, key=lambda c: tabu.index(c[1]))
-                    run["oldest_tabu"] += 1  # NOWE
-                if chosen is None:
-                    need_jump = "no_move"  # NOWE (było True)
-                    continue
-
-                move_f, move_n = chosen  # move_f = fitness, move_n = ruch do sąsiada
-                if move_f < best_fit:  # Jeżeli fitness lepszy od najlepszego w tym Tabu Search
-                    pre = (deepcopy(curr_sol), list(tabu),  # Dodaj do listy do możliwego backtrackingu
-                           [c for c in cands if
-                            c[1] != move_n])  # (rozw., lista_tabu, inni sąsiedzi (uporządkowani rosnąco))
-                run["makespans"].append(curr_fit)  # NOWE: koniec iteracji,
-                # po bloku if/else z najlepszym
-            # TO SIĘ WYKONUJE NAWET PO PERTURBACJI!
-            curr_sol.make_move(move_n, self.alternative_edges, self.time,
-                               self.no_wait_chain, self.no_wait_ops)  # Wykonaj najlepszy ruch
-            curr_fit, preds = curr_sol.fitness()  # Oblicz fitness
-            critical_path = make_path_from_preds(preds, 0, self.op_count + 1)  # Policz ścieżkę krytyczną
-            tabu.append(move_n)  # Dodaj ruch do listy Tabu (lista Tabu sama kasuje zbyt stare ruchy!)
-
-            if curr_fit < best_fit:  # Jeżeli obecne rozwiązanie najlepsze
-                best_sol, best_fit = deepcopy(curr_sol), curr_fit  # Zaktualizuj najlepsze rozw.
-                self.best_fitness = min(self.best_fitness, best_fit)  # Zaktualizuj najlepszy fitness
-                limit, iter_no_improv = iter_no_improv_max, 0  # Zresetuj iteracje bez poprawy
-                history.clear()  # Wyczyść historię fitness
-                if pre is not None and pre[
-                    2]:  # Jeżeli pre zostało stworzone w wyniku ruchu, a nie perturbacji i ma sąsiadów
-                    promising.append({"sol": pre[0], "tabu": pre[1], "moves": pre[2]})  # Dodaj do promising
-                    if len(promising) > max_promising:  # Jeżeli za dużo promising
-                        promising.pop(0)  # Wywal najstarszego promising
-            else:  # Jeżeli nie ma poprawy
-                iter_no_improv += 1  # Zwiększ licznik
-                history.append(curr_fit)  # Dodaj do historii fitness
-                if len(history) > 2 * max_delta * max_c:  # Jeżeli historia za długa
-                    del history[:-max_delta * max_c]  # Usuń najstarsze z historii
-                if iter_no_improv >= limit:
-                    need_jump = "stall"  # NOWE
-                elif self._is_cycling(history, max_c, max_delta):
-                    need_jump = "cycle"  # NOWE
-        run["best"], run["iterations"] = best_fit, iter_num  # NOWE: przed return
-        return best_sol, best_fit
-
-    def i_tsab(self, start_sol, max_e=8, max_d=5, time_limit=None,
-               ts_max_iter=10 ** 9, **ts_kwargs):
-        self._t0 = time.time()  # jedyny zegar: logi i limit czasu
-        out_of_time = lambda: time_limit is not None and time.time() - self._t0 > time_limit
-        self.max_d = max_d  # potrzebne w plot_elite_path
-        self.events, self.tabu_runs, self.last_nis = [], [], None  # nowy przebieg = nowe logi
-
-        # ---- rozwiązanie początkowe (z algorytmu konstrukcyjnego) ----
-        self.first_sol = deepcopy(start_sol)
-        first_fit = self.first_sol.fitness()[0]
-        self.best_fitness = first_fit  # C*: bez starych wartości z poprzedniego uruchomienia
-        self._log("start", fitness=first_fit, max_e=max_e, max_d=max_d, maxV=self.maxV)
-
-        star_sol, star_fit = None, np.inf
-
-        def finish(reason):
-            """Jedno wyjście: zapis najlepszego i wpis 'end' na każdej ścieżce."""
-            self.best_sol, self.best_fitness = star_sol, star_fit
-            self._log("end", reason=reason, star=star_fit, rounds=round_no)
-            return star_sol, star_fit
-
-        round_no = 0
-
-        # ---- faza inicjalizacji: budowa zbioru elitarnego ES ----
-        pi0 = deepcopy(start_sol)
-        sol, fit = self.tabu_search(pi0, ts_max_iter, label="init-1", **ts_kwargs)
-        elite = [(sol, fit)]
-        star_sol, star_fit = deepcopy(sol), fit
-        self._log("init", idx=1, nis=None, phi_fit=first_fit, fitness=fit,
-                  run=len(self.tabu_runs) - 1)
-
-        for idx in range(2, max_e + 1):
-            if out_of_time():
-                return finish("time")
-            phi = self.new_initial_solution(elite[-1][0], pi0)  # między π^{i-1} a π^0
-            nis = self.last_nis  # zapamiętaj przed tabu_search
-            phi_fit = phi.fitness()[0]
-            sol, fit = self.tabu_search(phi, ts_max_iter, label=f"init-{idx}", **ts_kwargs)
-            elite.append((sol, fit))
-            if fit < star_fit:
-                star_sol, star_fit = deepcopy(sol), fit
-            self._log("init", idx=idx, nis=nis, phi_fit=phi_fit, fitness=fit,
-                      run=len(self.tabu_runs) - 1)
-
-        # ---- faza pracy: zawężanie ES do centrum ----
-        seen_states = set()  # detektor ULC
-        end_reason = "time"  # jeśli pętla skończy się przez czas
-        while not out_of_time():
-            round_no += 1
-            k = min(range(len(elite)), key=lambda i: elite[i][1])  # centrum = najlepszy elitarny
-            centre = elite[k][0]
-            dists = [sol_distance(centre, e[0])[0] for e in elite]
-            l = max(range(len(elite)), key=lambda i: dists[i])  # najdalszy od centrum
-            self._log("round", n=round_no, k=k, l=l, fits=[e[1] for e in elite],
-                      dists=dists, star=star_fit)  # przed testem stopu
-
-            if dists[l] < max_d:
-                end_reason = "converged"
-                break
-
-            signature = (k, l, tuple(e[1] for e in elite))
-            if signature in seen_states:  # ULC
-                self._log("ulc", n=round_no, k=k, l=l, fits=[e[1] for e in elite])
-                elite[l] = (deepcopy(centre), elite[k][1])  # π^k w miejsce π^l
-                seen_states.clear()
-                continue
-            seen_states.add(signature)
-
-            phi = self.new_initial_solution(centre, elite[l][0])  # między π^k a π^l
-            nis = self.last_nis
-            phi_fit = phi.fitness()[0]
-            old_fit = elite[l][1]
-            sol, fit = self.tabu_search(phi, ts_max_iter, label=f"work-{round_no}", **ts_kwargs)
-            elite[l] = (sol, fit)  # bezwarunkowa zamiana
-
-            improved = fit < star_fit
-            if improved:
-                star_sol, star_fit = deepcopy(sol), fit
-            self._log("replace", n=round_no, l=l, old=old_fit, new=fit, phi_fit=phi_fit,
-                      nis=nis, run=len(self.tabu_runs) - 1, improved_star=improved)
-
-        return finish(end_reason)
-
-
-"""    def tabu_search(self, curr_sol, max_iter, tabu_tenure, iter_no_improv_max):
-        # print(curr_sol.binary_list)
-        self.best_sol = curr_sol
-        self.best_fitness, preds = curr_sol.fitness()
-        critical_path = make_path_from_preds(preds, 0, self.op_count + 1)
-        tabu_list = deque(maxlen=tabu_tenure)
         iter_num = 0
-        iter_no_improv = 0
-        while iter_num < max_iter and iter_no_improv < iter_no_improv_max:
+        no_improv_streak = 0
+        dive_left = 0
+        feasible_streak = 0
+        infeasible_streak = 0
+
+        def pick_best(candidates):
+            for score, c_cmax, c_viol, n, c_preds, applied_indices in candidates:
+                is_aspirated = (c_viol <= 1e-9 and c_cmax < best_fit)
+                if n not in tabu or is_aspirated:
+                    if n in tabu and is_aspirated:
+                        run["aspirated"] += 1
+                    return (score, c_cmax, c_viol, n, c_preds, applied_indices)
+            return None
+
+        if viol <= 1e-9 and best_fit <= self.lower_bound + 1e-9:
+            run["end_reason"] = "lower_bound"
+            run["best"] = best_fit
+            run["iterations"] = 0
+            return best_sol, best_fit
+
+        while iter_num < max_iter and not out_of_time():
             iter_num += 1
-            neighbours = self.get_neighbours(critical_path)
-            if not neighbours:
-                break
-            best_n = None
-            best_n_fitness = np.inf
-            best_n_preds = None
-            no_improv = True
-            for n in neighbours:
-                change = curr_sol.make_move(n, self.alternative_edges, self.time, self.no_wait_chain, self.no_wait_ops)
-                fitness, preds = curr_sol.fitness()
-                if fitness < self.best_fitness:
-                    self.best_sol = curr_sol
-                    self.best_fitness = fitness
-                    best_n = n
-                    best_n_fitness = fitness
-                    best_n_preds = preds
-                    no_improv = False
-                    iter_no_improv = -1
-                elif fitness < best_n_fitness and n not in tabu_list:
-                    best_n = n
-                    best_n_fitness = fitness
-                    best_n_preds = preds
-                curr_sol.reverse_move(n, *change, self.time)
-                # print(fitness, self.best_fitness)
-            iter_no_improv += int(no_improv)
-            if best_n is None:
-                tabu_list.popleft()
-                continue
-            curr_sol.make_move(best_n, self.alternative_edges, self.time, self.no_wait_chain, self.no_wait_ops)
-            critical_path = make_path_from_preds(best_n_preds, 0, self.op_count + 1)
-            print(best_n, best_n_fitness)
-            tabu_list.append(best_n)
-            if len(tabu_list) > tabu_tenure:
-                tabu_list.popleft()
-        return curr_sol"""
+            chosen = None
+            cands = []
+
+            # --- Step 1: In "feasible" mode, sample a small subset of critical_path ---
+            if mode == "feasible":
+                cp_pool = self.get_neighbours(critical_path)
+                if cp_pool:
+                    cands, skipped = self._sample_valid_neighbours(
+                        curr_sol, cp_pool, lam,
+                        target_valid=sample_size, max_evals=max_evals, tabu=tabu,
+                    )
+                    run["infeasible"] += skipped
+
+                    # Step 2: Are ALL sampled critical_path neighbours infeasible (viol > 0 or forward cycle)?
+                    has_feasible_cp = any(c[2] <= 1e-9 and c[3] not in tabu for c in cands)
+                    if not has_feasible_cp:
+                        mode = "dive"
+                        dive_left = dive_steps
+                        no_improv_streak = 0
+                        run["dives"] += 1
+                        run["jumps"].append(len(run["makespans"]))
+                        run["jump_causes"].append("dive_cp_infeasible")
+                    else:
+                        chosen = pick_best([c for c in cands if c[2] <= 1e-9])
+
+            # --- Step 2: "dive" or "repair" mode ---
+            if chosen is None and mode in ("dive", "repair"):
+                if mode == "dive":
+                    dive_pool = self._adjacent_dive_alternatives(curr_sol)
+                    if not dive_pool:
+                        dive_pool = nowait_alternatives or all_alternatives
+                    use_shuffle = False
+                else:
+                    dive_pool = self._adjacent_repair_alternatives(curr_sol, critical_path)
+                    use_shuffle = False
+                    if not dive_pool:
+                        dive_pool = all_alternatives
+                        use_shuffle = True
+
+                cands, skipped = self._sample_valid_neighbours(
+                    curr_sol,
+                    dive_pool,
+                    lam,
+                    target_valid=sample_size,
+                    max_evals=max_evals,
+                    tabu=tabu,
+                    shuffle=use_shuffle,
+                )
+                run["infeasible"] += skipped
+
+                if mode == "dive":
+                    infeas_non_tabu = [c for c in cands if c[2] > 1e-9 and c[3] not in tabu]
+                    if infeas_non_tabu:
+                        # Force the least-damaging infeasible move to cross into infeasible space
+                        infeas_non_tabu.sort(key=lambda c: c[2])  # smallest violation V first
+                        chosen = infeas_non_tabu[0]
+                    else:
+                        chosen = pick_best(cands)
+                else:
+                    chosen = pick_best(cands)
+
+            # --- Step 3: If the sample had ZERO forward-acyclic moves, check full neighbourhood ---
+            if chosen is None and not cands:
+                full_cands, full_skipped = self._sample_valid_neighbours(
+                    curr_sol, all_alternatives, lam,
+                    target_valid=1, max_evals=len(all_alternatives), tabu=tabu,
+                )
+                run["infeasible"] += full_skipped
+                if full_cands:
+                    cands = full_cands
+                    chosen = pick_best(cands)
+                else:
+                    # Truly EVERY single-arc flip creates a forward cycle -> trigger cycle-breaking repair
+                    repaired = self._try_repair_fallback(
+                        curr_sol, all_alternatives, max_attempts=10, max_repair_steps=max_repair_steps
+                    )
+                    if repaired is not None:
+                        chosen = repaired
+                        run["repaired_moves"] += 1
+                        run["jumps"].append(len(run["makespans"]))
+                        run["jump_causes"].append("cycle_repair")
+                    elif best_sol is not None:
+                        # Last-ditch restart from best_sol with a small kick
+                        curr_sol = deepcopy(best_sol)
+                        applied = self._perturb(curr_sol, n_moves=3)
+                        cmax, viol, preds = curr_sol.relaxed_fitness(self.time)
+                        if cmax < np.inf:
+                            critical_path = make_path_from_preds(preds, 0, self.op_count + 1)
+                            tabu.clear()
+                            for m in applied:
+                                tabu.append(m)
+                            mode = "feasible" if viol <= 1e-9 else "repair"
+                            no_improv_streak = 0
+                            run["restarts"] += 1
+                            run["jumps"].append(len(run["makespans"]))
+                            run["jump_causes"].append("restart_no_move")
+                            continue
+                        run["end_reason"] = "no_move"
+                        break
+                    else:
+                        run["end_reason"] = "no_move"
+                        break
+
+            # If cands exist but all were tabu, allow oldest tabu as a last resort
+            if chosen is None and cands:
+                chosen = min(cands, key=lambda c: tabu.index(c[3]) if c[3] in tabu else -1)
+                run["oldest_tabu"] += 1
+
+            # --- Apply move (single flip OR compound repair cascade) ---
+            _, cmax, viol, move_n, preds, applied_indices = chosen
+            for m_idx in applied_indices:
+                curr_sol.make_move(
+                    m_idx, self.alternative_edges, self.time, self.no_wait_chain, self.no_wait_ops
+                )
+                tabu.append(m_idx)
+
+            critical_path = make_path_from_preds(preds, 0, self.op_count + 1)
+
+            # --- Update feasibility stats & best feasible solution ---
+            if viol <= 1e-9:
+                run["feasible_steps"] += 1
+                feasible_streak += 1
+                infeasible_streak = 0
+                if cmax < best_fit:
+                    best_sol = deepcopy(curr_sol)
+                    best_fit = cmax
+                    best_sig = tuple(curr_sol.binary_list)
+                    run["best_matches"] = []
+                    self.best_sol = best_sol
+                    self.best_fitness = best_fit
+                    no_improv_streak = 0
+                    if best_fit <= self.lower_bound + 1e-9:
+                        run["end_reason"] = "lower_bound"
+                        run["makespans"].append(cmax)
+                        run["scores"].append(cmax + lam * viol)
+                        run["violations"].append(viol)
+                        run["lambdas"].append(lam)
+                        run["modes"].append(mode)
+                        break
+                elif abs(cmax - best_fit) <= 1e-9:
+                    is_same = (tuple(curr_sol.binary_list) == best_sig)
+                    run["best_matches"].append((iter_num, is_same))
+                    no_improv_streak += 1
+                else:
+                    no_improv_streak += 1
+            else:
+                run["infeasible_steps"] += 1
+                infeasible_streak += 1
+                feasible_streak = 0
+                no_improv_streak += 1
+
+            # --- Mode transitions & adaptive penalty lambda ---
+            if mode == "feasible":
+                if feasible_streak >= update_interval:
+                    lam = max(lam * lam_dec, lam_min)
+                    feasible_streak = 0
+                if no_improv_streak >= osc_patience:
+                    mode = "dive"
+                    dive_left = dive_steps
+                    no_improv_streak = 0
+                    run["dives"] += 1
+                    run["jumps"].append(len(run["makespans"]))
+                    run["jump_causes"].append("dive_patience")
+
+            elif mode == "dive":
+                dive_left -= 1
+                if dive_left <= 0:
+                    mode = "repair"
+                    infeasible_streak = 0
+
+            elif mode == "repair":
+                if viol <= 1e-9:
+                    mode = "feasible"
+                    feasible_streak = 0
+                    no_improv_streak = 0
+                elif infeasible_streak >= update_interval:
+                    lam = min(lam * lam_inc, lam_max)
+                    infeasible_streak = 0
+
+            curr_score = cmax + lam * viol
+            run["makespans"].append(cmax)
+            run["scores"].append(curr_score)
+            run["violations"].append(viol)
+            run["lambdas"].append(lam)
+            run["modes"].append(mode)
+
+        if out_of_time():
+            run["end_reason"] = "time"
+
+        run["best"] = best_fit
+        run["iterations"] = iter_num
+        self.best_sol = best_sol
+        self.best_fitness = best_fit
+        return best_sol, best_fit

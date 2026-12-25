@@ -57,5 +57,42 @@ class Graph:
             min_dist_from_i = result
             return True, -min_dist_from_i[0][node_j]
 
+    def find_positive_cycle(self):
+        """
+        Return a list of edges (u, v) forming a positive cycle in the original graph,
+        or None if the graph has no positive cycles.
+        """
+        n = self.shape[0]
+        dist = [0.0] * n
+        parent = [-1] * n
+        edges = list(self.data.items())  # ((u, v), -weight)
+
+        last_updated = -1
+        for _ in range(n):
+            last_updated = -1
+            for (u, v), w in edges:
+                if dist[u] + w < dist[v] - 1e-12:
+                    dist[v] = dist[u] + w
+                    parent[v] = u
+                    last_updated = v
+            if last_updated == -1:
+                return None  # No positive cycle
+
+        # Walk back n steps to guarantee we land inside the cycle
+        v = last_updated
+        for _ in range(n):
+            v = parent[v]
+
+        cycle_edges = []
+        curr = v
+        while True:
+            prev = parent[curr]
+            cycle_edges.append((prev, curr))
+            curr = prev
+            if curr == v:
+                break
+        cycle_edges.reverse()
+        return cycle_edges
+
     def __repr__(self):
         return str(self.to_csgraph())

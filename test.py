@@ -1,43 +1,40 @@
-from Problem import Problem
-import matplotlib.pyplot as plt
+import importlib
+import Solution as S
+import Problem as P
 
-problem = Problem()
-problem.read_problem("instancje_test/benchmark_10x10.txt")
-# problem.print_problem()
-start_sol = problem.find_first_solution()
-problem.save("zapisy/first_sol")
-# #%%
-# problem = Problem.load("zapisy/first_sol")
-# ts_kwargs = {"tabu_tenure": 8,
-#              "iter_no_improv_max": 10000,
-#              "iter_no_improv_bjt": 2000,
-#              "max_promising": 3,
-#              "max_c": 2,
-#              "max_delta": 20}
-# star_sol, star_fit = problem.i_tsab(start_sol, max_e=8, max_d=3, time_limit=300,
-#                                     ts_max_iter=10 ** 6, **ts_kwargs)
-# problem.plot_history()
-# problem.plot_elite_path()
-#%%
-from Problem import Problem
-problem = Problem.load("zapisy/first_sol")
-ts_kwargs = {"tabu_tenure": 15,
-             "iter_no_improv_max": 10000,
-             "iter_no_improv_bjt": 2000,
-             "max_promising": 5,
-             "max_c": 3,
-             "max_delta": 30,
-             "perturbs_left": 5,
-             "perturb_strength": 10}
-start_sol = problem.first_sol
-star_sol, star_fit = problem.i_tsab(start_sol, max_e=8, max_d=4, time_limit=300,
-                                    ts_max_iter=10 ** 6, **ts_kwargs)
-problem.print_path_summary()
-problem.save("zapisy/wynik")
+# Reload in case you run inside IPython / Jupyter
+importlib.reload(S)
+importlib.reload(P)
 
-  #%%
+problem = P.Problem.load("zapisy/first_sol")
 
-problem = Problem.load("zapisy/wynik")
+best_sol, best_fit = problem.oscillation_tabu_search(
+    problem.first_sol,
+    max_iter=50000,
+    time_limit=60,
+    tabu_tenure=15,
+    lam_init=1.0,
+    lam_min=0.05,
+    lam_max=1000.0,
+    lam_inc=1.02,
+    lam_dec=0.98,
+    update_interval=5,
+    sample_size=15,
+    max_evals=30,
+    osc_patience=50,
+    dive_steps=4,
+    max_repair_steps=6,
+    label="osc-ts",
+)
+
+run = problem.tabu_runs[0]
+print(f"Best feasible Cmax: {best_fit}")
+print(f"Iterations: {run['iterations']}, Dives: {run['dives']}, Restarts: {run['restarts']}, end: {run['end_reason']}")
+print(f"Feasible steps: {run['feasible_steps']}, Infeasible steps: {run['infeasible_steps']}")
+print(f"Repaired moves: {run['repaired_moves']}, Skipped cycles: {run['infeasible']}")
+print(f"Min lam: {min(run['lambdas']):.4f}, Max lam: {max(run['lambdas']):.4f}")
+print(f"Unique Cmax values: {sorted(set(run['makespans']))}")
+print(f"Best_matches: {run['best_matches']}")
+
+problem.save("zapisy/wynik_osc")
 problem.plot_history()
-
-

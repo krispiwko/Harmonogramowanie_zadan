@@ -44,6 +44,9 @@ class Solution:
         # print(self.prev_ops)
         self.back_edges = {nw_chain: self.get_new_back_edges(nw_chain_ops[nw_chain])
                            for nw_chain in range(1, nw_chain_num + 1)}
+        for edges in self.back_edges.values():
+            for edge in edges:
+                self.add_edge(edge, -time[edge[1]])
         # print(self.back_edges)
 
     def reinitialize_self(self, fixed_edges, nw_chain_ops, time):
@@ -238,6 +241,64 @@ class Solution:
             return max_dist, preds
         return np.inf, preds
 
+    def relaxed_fitness(self, time):
+        """
+        Compute (cmax, violation, preds) while minimizing Bellman-Ford calls:
+        1. First check the full graph (with back_edges) using regular fitness().
+           If valid (no positive cycle), return (cmax, 0.0, preds) immediately — 1 BF call.
+        2. Only if a positive cycle exists, temporarily remove negative-weight back_edges,
+           run Bellman-Ford once on the relaxed graph to get start times and preds,
+           compute total no-wait violation V, and restore back_edges — 2 BF calls total.
+        """
+        # Fast path: 1 Bellman-Ford call for feasible solutions
+        cmax, preds = self.fitness()
+        if cmax < np.inf:
+            return cmax, 0.0, preds
+
+        # Fallback: positive cycle detected -> relax negative back_edges
+        removed = []
+        for nw_chain, edges in self.back_edges.items():
+            for edge in edges:
+                val = self.graph_matrix.get_edge(edge)
+                if val != -np.inf and val < 0:
+                    self.graph_matrix.del_edge(edge)
+                    removed.append((edge, val))
+
+        csr_graph = self.graph_matrix.to_csgraph()
+        from scipy.sparse.csgraph import bellman_ford
+        from scipy.sparse.csgraph import NegativeCycleError as PositiveCycleError
+
+        try:
+            min_dists, r_preds = bellman_ford(
+                csr_graph, directed=True, indices=(0,), return_predecessors=True
+            )
+            start_times = -min_dists[0]
+            cmax = start_times[self.op_count + 1]
+            preds = r_preds[0]
+            valid = True
+        except PositiveCycleError:
+            start_times = None
+            cmax = np.inf
+            preds = None
+            valid = False
+
+        # Always restore back_edges
+        for edge, val in removed:
+            self.graph_matrix.add_edge(edge, val)
+
+        if not valid:
+            return np.inf, np.inf, None
+
+        # Compute total no-wait violation V = sum(max(0, S_j - (S_i + t_i)))
+        violation = 0.0
+        for edge, _ in removed:
+            j, i = edge[0], edge[1]
+            wait = start_times[j] - (start_times[i] + time[i])
+            if wait > 1e-9:
+                violation += wait
+
+        return cmax, violation, preds
+
     def make_move(self, move_index, alternative_edges, time, nw_chain, nw_chain_ops, new_choice=None):
         alternative = alternative_edges[move_index]
         prev_choice = self.binary_list[move_index]
@@ -287,3 +348,25 @@ class Solution:
         new_choice = self.binary_list[move_index]
         prev_choice = int(not new_choice)
         self.binary_list[move_index] = prev_choice
+
+    def get_relaxed_start_times(self):
+        """Return start times S_i (temporarily removing back_edges only if a positive cycle exists)."""
+        from scipy.sparse.csgraph import bellman_ford, NegativeCycleError as PositiveCycleError
+
+        try:
+            min_dists = bellman_ford(self.graph_matrix.to_csgraph(), directed=True, indices=(0,))
+            return -min_dists[0]
+        except PositiveCycleError:
+            removed = []
+            for edges in self.back_edges.values():
+                for edge in edges:
+                    val = self.graph_matrix.get_edge(edge)
+                    if val != np.inf and val < 0:
+                        self.graph_matrix.del_edge(edge)
+                        removed.append((edge, val))
+            try:
+                min_dists = bellman_ford(self.graph_matrix.to_csgraph(), directed=True, indices=(0,))
+                return -min_dists[0]
+            finally:
+                for edge, val in removed:
+                    self.graph_matrix.add_edge(edge, val)
